@@ -12,6 +12,7 @@
 #include <wil/resource.h>
 
 #include <functional>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -57,6 +58,7 @@ public:
     bool CommitExternalBookmarkDrop(const std::wstring& title, const std::wstring& path, POINT screenPt);
     void ClearExternalDropFeedback();
 
+    std::optional<RECT> ItemRectForRootIndex(size_t rootIndex) const noexcept;
     HWND Hwnd() const noexcept { return m_hwnd; }
 
 private:

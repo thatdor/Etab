@@ -446,6 +446,68 @@ int main() {
             std::printf("[PASS] BookmarkModel::MoveNode (bar, vertical, cross-folder, cycle guard) verified\n");
         }
 
+        // Verify real Win32 message-level BookmarkBar horizontal drag reorder & drop-into-folder
+        {
+            win.Bookmarks().MutableRoots().clear();
+            const std::string fId = win.Bookmarks().AddFolder("", -1, L"TargetFolder");
+            const std::string b1Id = win.Bookmarks().AddBookmark("", -1, L"ItemOne", L"C:\\");
+            const std::string b2Id = win.Bookmarks().AddBookmark("", -1, L"ItemTwo", L"C:\\Windows");
+            win.MutableBookmarkBar().Refresh();
+            PumpMessagesFor(50);
+
+            auto rFolder = win.GetBookmarkBar().ItemRectForRootIndex(0);
+            auto rItem1 = win.GetBookmarkBar().ItemRectForRootIndex(1);
+            auto rItem2 = win.GetBookmarkBar().ItemRectForRootIndex(2);
+            if (!rFolder || !rItem1 || !rItem2) {
+                std::printf("[FAIL] Missing BookmarkBar item layouts for drag test\n");
+                return 1;
+            }
+
+            HWND barHwnd = win.GetBookmarkBar().Hwnd();
+            const int midY = (rItem1->top + rItem1->bottom) / 2;
+
+            // 1) Drag ItemTwo left before ItemOne (horizontal reorder on BookmarkBar)
+            const int startX2 = (rItem2->left + rItem2->right) / 2;
+            const int targetXBefore1 = rItem1->left + 4;
+            SendMessageW(barHwnd, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(startX2, midY));
+            SendMessageW(barHwnd, WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM(startX2 - 12, midY));
+            SendMessageW(barHwnd, WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM(targetXBefore1, midY));
+            SendMessageW(barHwnd, WM_LBUTTONUP, 0, MAKELPARAM(targetXBefore1, midY));
+            PumpMessagesFor(50);
+
+            if (win.Bookmarks().Roots().size() != 3 ||
+                win.Bookmarks().Roots()[1].id != b2Id ||
+                win.Bookmarks().Roots()[2].id != b1Id) {
+                std::printf("[FAIL] BookmarkBar horizontal drag reorder failed (roots[1]=%s, roots[2]=%s)\n",
+                            win.Bookmarks().Roots()[1].id.c_str(),
+                            win.Bookmarks().Roots()[2].id.c_str());
+                return 1;
+            }
+
+            // 2) Drag ItemTwo into center of TargetFolder on BookmarkBar
+            auto rFolderAfter = win.GetBookmarkBar().ItemRectForRootIndex(0);
+            auto rItem2After = win.GetBookmarkBar().ItemRectForRootIndex(1);
+            if (!rFolderAfter || !rItem2After) {
+                std::printf("[FAIL] Missing BookmarkBar layouts after reorder\n");
+                return 1;
+            }
+            const int startX2New = (rItem2After->left + rItem2After->right) / 2;
+            const int folderCenterX = (rFolderAfter->left + rFolderAfter->right) / 2;
+            SendMessageW(barHwnd, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(startX2New, midY));
+            SendMessageW(barHwnd, WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM(startX2New - 12, midY));
+            SendMessageW(barHwnd, WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM(folderCenterX, midY));
+            SendMessageW(barHwnd, WM_LBUTTONUP, 0, MAKELPARAM(folderCenterX, midY));
+            PumpMessagesFor(50);
+
+            const auto* fNode = win.Bookmarks().FindNode(fId);
+            if (!fNode || fNode->children.size() != 1 || fNode->children[0].id != b2Id ||
+                win.Bookmarks().Roots().size() != 2) {
+                std::printf("[FAIL] BookmarkBar drag into folder failed\n");
+                return 1;
+            }
+            std::printf("[PASS] BookmarkBar message-level horizontal reorder & drop-into-folder verified\n");
+        }
+
         win.Destroy();
         PumpMessagesFor(100);
     }

@@ -846,21 +846,25 @@ void BookmarkBar::UpdateDropFeedback(POINT screenPt, const std::string& dragNode
     for (const auto& lay : m_layouts) {
         if (lay.rootIndex >= roots.size()) continue;
         const auto& node = roots[lay.rootIndex];
-        if (node.type == BookmarkNodeType::Folder && PtInRect(&lay.rect, pt)) {
+        if (node.type == BookmarkNodeType::Folder &&
+            pt.x >= lay.rect.left && pt.x <= lay.rect.right) {
             const bool canDropInto =
                 dragNodeId.empty() || !m_model->IsDescendantOrSelf(dragNodeId, node.id);
             if (canDropInto) {
                 if (dragNodeId.empty()) {
-                    m_dropTargetFolderId = node.id;
-                    InvalidateRect(m_hwnd, nullptr, FALSE);
-                    return;
-                }
-                const int w = std::max<int>(1, lay.rect.right - lay.rect.left);
-                const int edge = std::max<int>(Scale(8), w * 22 / 100);
-                if (pt.x > lay.rect.left + edge && pt.x < lay.rect.right - edge) {
-                    m_dropTargetFolderId = node.id;
-                    InvalidateRect(m_hwnd, nullptr, FALSE);
-                    return;
+                    if (PtInRect(&lay.rect, pt)) {
+                        m_dropTargetFolderId = node.id;
+                        InvalidateRect(m_hwnd, nullptr, FALSE);
+                        return;
+                    }
+                } else {
+                    const int w = std::max<int>(1, lay.rect.right - lay.rect.left);
+                    const int edge = std::clamp(w * 18 / 100, Scale(5), Scale(12));
+                    if (pt.x > lay.rect.left + edge && pt.x < lay.rect.right - edge) {
+                        m_dropTargetFolderId = node.id;
+                        InvalidateRect(m_hwnd, nullptr, FALSE);
+                        return;
+                    }
                 }
             }
         }
@@ -975,6 +979,15 @@ void BookmarkBar::ClearExternalDropFeedback() {
     ClearDropFeedback();
 }
 
+std::optional<RECT> BookmarkBar::ItemRectForRootIndex(size_t rootIndex) const noexcept {
+    for (const auto& lay : m_layouts) {
+        if (lay.rootIndex == rootIndex) {
+            return lay.rect;
+        }
+    }
+    return std::nullopt;
+}
+
 LRESULT BookmarkBar::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
     switch (msg) {
     case WM_ERASEBKGND:
@@ -1033,6 +1046,7 @@ LRESULT BookmarkBar::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                 }
                 RECT barRc{};
                 GetWindowRect(m_hwnd, &barRc);
+                InflateRect(&barRc, 0, Scale(12));
                 if (PtInRect(&barRc, screenPt)) {
                     UpdateDropFeedback(screenPt, m_dragNodeId);
                 } else {
@@ -1092,27 +1106,42 @@ LRESULT BookmarkBar::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
         if (wasDragging) {
             POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
             ClientToScreen(m_hwnd, &pt);
-            ReleaseCapture();
 
+            bool hasPopupDrop = false;
             if (m_menuController && m_menuController->IsOpen() &&
                 m_menuController->IsPointInAnyMenu(pt)) {
+                hasPopupDrop = true;
+            }
+
+            if (!hasPopupDrop) {
+                RECT barRc{};
+                GetWindowRect(m_hwnd, &barRc);
+                InflateRect(&barRc, 0, Scale(12));
+                if (PtInRect(&barRc, pt)) {
+                    UpdateDropFeedback(pt, dragId);
+                }
+            }
+
+            const bool hadDrop = m_dragOverActive;
+            const std::string dstFolder = m_dropTargetFolderId;
+            const int dstIdx = m_dropInsertIndex;
+
+            // ReleaseCapture synchronously triggers WM_CAPTURECHANGED which clears drop state,
+            // so we snapshot dstFolder/dstIdx BEFORE calling ReleaseCapture().
+            ReleaseCapture();
+
+            if (hasPopupDrop) {
                 m_menuController->CommitDragDrop(dragId, pt);
                 ClearDropFeedback();
                 return 0;
             }
 
-            if (m_dragOverActive && m_model) {
-                const std::string dstFolder = m_dropTargetFolderId;
-                const int dstIdx = m_dropInsertIndex;
-                ClearDropFeedback();
-                if (m_model->MoveNode(dragId, dstFolder, dstIdx)) {
-                    if (m_menuController) {
-                        m_menuController->DismissAll();
-                    }
-                    OnBookmarkMutated();
+            ClearDropFeedback();
+            if (hadDrop && m_model && m_model->MoveNode(dragId, dstFolder, dstIdx)) {
+                if (m_menuController) {
+                    m_menuController->DismissAll();
                 }
-            } else {
-                ClearDropFeedback();
+                OnBookmarkMutated();
             }
             if (m_menuController) {
                 m_menuController->ClearAllDragFeedback();
