@@ -42,6 +42,8 @@ add_library(etab_core STATIC
   src/input/AcceleratorRouter.cpp
   src/input/MouseHookManager.cpp
   src/ipc/IpcServer.cpp
+  src/integration/ExplorerIntegration.cpp
+  src/integration/WinEHook.cpp
 )
 
 target_include_directories(etab_core PUBLIC

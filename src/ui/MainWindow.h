@@ -5,6 +5,7 @@
 #include "app/SessionStore.h"
 #include "input/AcceleratorRouter.h"
 #include "input/MouseHookManager.h"
+#include "integration/WinEHook.h"
 #include "ipc/IpcServer.h"
 #include "shell/IconCache.h"
 #include "shell/PidlUtils.h"
@@ -94,9 +95,11 @@ public:
     static constexpr UINT WM_APP_GO_UP = WM_APP + 10;
     static constexpr UINT WM_APP_OPEN_BG_FOLDER = WM_APP + 11;
     static constexpr UINT WM_APP_IPC_DISPATCH = WM_APP + 12;
+    static constexpr UINT WM_APP_WIN_E = WM_APP + 13;
 
 private:
     std::string HandleIpcJson(const std::string& requestJson);
+    void ShowSettingsMenu(POINT screenPt);
     size_t InsertTab(PCIDLIST_ABSOLUTE pidl, bool pinned);
     void LayoutChildren();
     RECT ComputeViewBounds() const;
@@ -128,6 +131,7 @@ private:
     BookmarkModel m_bookmarks;
     BookmarkMenuController m_bookmarkMenu;
     MouseHookManager m_mouseHook;
+    WinEHook m_winEHook;
     IpcServer m_ipcServer;
 
     TabStrip m_tabStrip;

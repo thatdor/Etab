@@ -171,7 +171,17 @@ void NavBar::LayoutControls() {
     }
 
     curX += Scale(6);
-    const int boxRight = std::max(curX + Scale(48), clientW - padX);
+    const int menuBtnSize = Scale(26);
+    const int menuGap = Scale(4);
+    m_buttonRects[static_cast<size_t>(ButtonId::Menu)] = RECT{
+        std::max(curX, clientW - padX - menuBtnSize),
+        btnTop,
+        clientW - padX,
+        btnTop + btnSize};
+
+    const int boxRight = std::max<int>(
+        curX + Scale(48),
+        static_cast<int>(m_buttonRects[static_cast<size_t>(ButtonId::Menu)].left) - menuGap);
     m_addressBoxRect = RECT{curX, btnTop, boxRight, btnTop + btnSize};
 
     const int starSize = Scale(24);
@@ -342,6 +352,16 @@ void NavBar::Paint(HDC hdc) {
         &starRc,
         DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 
+    // Settings menu button ('⋮')
+    RECT menuRc = m_buttonRects[static_cast<size_t>(ButtonId::Menu)];
+    if (m_hoverButton == static_cast<int>(ButtonId::Menu)) {
+        HBRUSH menuHover = CreateSolidBrush(RGB(232, 234, 237));
+        FillRect(memDc, &menuRc, menuHover);
+        DeleteObject(menuHover);
+    }
+    SetTextColor(memDc, RGB(60, 64, 67));
+    DrawTextW(memDc, L"\u22EE", 1, &menuRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+
     BitBlt(hdc, 0, 0, w, h, memDc, 0, 0, SRCCOPY);
 
     if (oldFont) {
@@ -413,6 +433,14 @@ LRESULT NavBar::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             break;
         case ButtonId::Star:
             if (m_callbacks.onToggleBookmark) m_callbacks.onToggleBookmark();
+            break;
+        case ButtonId::Menu:
+            if (m_callbacks.onOpenMenu) {
+                const RECT& mr = m_buttonRects[static_cast<size_t>(ButtonId::Menu)];
+                POINT screenPt{mr.right, mr.bottom + 2};
+                ClientToScreen(m_hwnd, &screenPt);
+                m_callbacks.onOpenMenu(screenPt);
+            }
             break;
         default:
             break;

@@ -16,6 +16,7 @@ struct NavBarCallbacks {
     std::function<void()> onUp;
     std::function<void()> onRefresh;
     std::function<void()> onToggleBookmark;
+    std::function<void(POINT screenPt)> onOpenMenu;
     std::function<void(std::wstring_view path)> onNavigatePath;
     std::function<void()> onEscapeAddressBar;
 };
@@ -48,7 +49,8 @@ private:
         Up = 2,
         Refresh = 3,
         Star = 4,
-        Count = 5
+        Menu = 5,
+        Count = 6
     };
 
     int Scale(int dip) const noexcept;

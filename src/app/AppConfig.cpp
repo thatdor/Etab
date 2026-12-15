@@ -105,6 +105,9 @@ AppConfig LoadAppConfig(const std::filesystem::path& path) {
         if (auto it = j.find("close_menu_on_middle_click"); it != j.end() && it->is_boolean()) {
             cfg.close_menu_on_middle_click = it->get<bool>();
         }
+        if (auto it = j.find("intercept_win_e"); it != j.end() && it->is_boolean()) {
+            cfg.intercept_win_e = it->get<bool>();
+        }
     } catch (...) {
         return AppConfig{};
     }
@@ -126,6 +129,7 @@ bool SaveAppConfigAtomic(const std::filesystem::path& path, const AppConfig& cfg
         {"double_click_tabbar_new_tab", cfg.double_click_tabbar_new_tab},
         {"restore_last_session", cfg.restore_last_session},
         {"close_menu_on_middle_click", cfg.close_menu_on_middle_click},
+        {"intercept_win_e", cfg.intercept_win_e},
     };
     const std::string data = j.dump(2) + "\n";
 

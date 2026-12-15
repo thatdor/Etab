@@ -1,5 +1,7 @@
 #include "ui/MainWindow.h"
 
+#include "integration/ExplorerIntegration.h"
+
 #include <dwmapi.h>
 #include <nlohmann/json.hpp>
 #include <shellapi.h>
@@ -202,6 +204,7 @@ bool MainWindow::Create(int nCmdShow, bool enableSingleInstancePipe) {
                 if (auto* t = ActiveTab()) t->Refresh();
             },
             .onToggleBookmark = [this]() { ToggleCurrentFolderBookmark(); },
+            .onOpenMenu = [this](POINT screenPt) { ShowSettingsMenu(screenPt); },
             .onNavigatePath = [this](std::wstring_view path) {
                 if (TryHandleAddressCommand(path)) {
                     return;
@@ -253,6 +256,9 @@ bool MainWindow::Create(int nCmdShow, bool enableSingleInstancePipe) {
     m_bookmarkBar.SetVisible(m_config.show_bookmark_bar);
 
     m_mouseHook.Install(this);
+    if (m_config.intercept_win_e) {
+        m_winEHook.Install(m_hwnd, WM_APP_WIN_E);
+    }
     m_ipcServer.Start(
         m_hwnd,
         WM_APP_IPC_DISPATCH,
@@ -284,6 +290,7 @@ void MainWindow::Destroy() {
 
     m_bookmarkMenu.DismissAll();
     m_ipcServer.Stop();
+    m_winEHook.Uninstall();
     m_mouseHook.Uninstall();
     m_bookmarkBar.Destroy();
 
@@ -779,6 +786,111 @@ void MainWindow::ShowTabContextMenu(size_t index, POINT screenPt) {
         break;
     default:
         break;
+    }
+}
+
+void MainWindow::ShowSettingsMenu(POINT screenPt) {
+    enum SettingsCmd : UINT {
+        kCfgBookmarkBar = 101,
+        kCfgStatusBar = 102,
+        kCfgDblClickGoUp = 103,
+        kCfgDblClickTabNew = 104,
+        kCfgRestoreSession = 105,
+        kCfgTakeoverFolder = 106,
+        kCfgInterceptWinE = 107,
+        kCfgOpenDataDir = 108,
+    };
+
+    HMENU menu = CreatePopupMenu();
+    if (!menu) {
+        return;
+    }
+
+    auto flags = [](bool checked) -> UINT {
+        return MF_STRING | (checked ? MF_CHECKED : MF_UNCHECKED);
+    };
+
+    AppendMenuW(menu, flags(m_config.show_bookmark_bar), kCfgBookmarkBar, L"显示书签栏 (Ctrl+Shift+B)");
+    AppendMenuW(menu, flags(m_config.show_status_bar), kCfgStatusBar, L"显示底部状态栏 (新标签生效)");
+    AppendMenuW(menu, flags(m_config.double_click_blank_go_up), kCfgDblClickGoUp, L"双击空白返回上一级");
+    AppendMenuW(menu, flags(m_config.double_click_tabbar_new_tab), kCfgDblClickTabNew, L"双击标签栏空白新建标签");
+    AppendMenuW(menu, flags(m_config.restore_last_session), kCfgRestoreSession, L"启动时恢复上次会话");
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(
+        menu,
+        flags(IsDefaultFolderTakeoverEnabled()),
+        kCfgTakeoverFolder,
+        L"[可选] 接管默认文件夹打开 (仅当前用户 HKCU)");
+    AppendMenuW(
+        menu,
+        flags(m_config.intercept_win_e),
+        kCfgInterceptWinE,
+        L"[可选] 接管 Win+E 快捷键");
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING, kCfgOpenDataDir, L"打开配置与数据目录");
+
+    const UINT cmd = TrackPopupMenu(
+        menu,
+        TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTALIGN | TPM_RIGHTBUTTON,
+        screenPt.x,
+        screenPt.y,
+        0,
+        m_hwnd,
+        nullptr);
+    DestroyMenu(menu);
+
+    bool saveConfig = false;
+    switch (cmd) {
+    case kCfgBookmarkBar:
+        ToggleBookmarkBar();
+        break;
+    case kCfgStatusBar:
+        m_config.show_status_bar = !m_config.show_status_bar;
+        saveConfig = true;
+        break;
+    case kCfgDblClickGoUp:
+        m_config.double_click_blank_go_up = !m_config.double_click_blank_go_up;
+        saveConfig = true;
+        break;
+    case kCfgDblClickTabNew:
+        m_config.double_click_tabbar_new_tab = !m_config.double_click_tabbar_new_tab;
+        saveConfig = true;
+        break;
+    case kCfgRestoreSession:
+        m_config.restore_last_session = !m_config.restore_last_session;
+        saveConfig = true;
+        break;
+    case kCfgTakeoverFolder:
+        if (IsDefaultFolderTakeoverEnabled()) {
+            DisableDefaultFolderTakeover();
+        } else {
+            wchar_t exeBuf[MAX_PATH]{};
+            DWORD len = GetModuleFileNameW(nullptr, exeBuf, MAX_PATH);
+            if (len > 0 && len < MAX_PATH) {
+                EnableDefaultFolderTakeover(exeBuf);
+            }
+        }
+        break;
+    case kCfgInterceptWinE:
+        m_config.intercept_win_e = !m_config.intercept_win_e;
+        if (m_config.intercept_win_e) {
+            m_winEHook.Install(m_hwnd, WM_APP_WIN_E);
+        } else {
+            m_winEHook.Uninstall();
+        }
+        saveConfig = true;
+        break;
+    case kCfgOpenDataDir:
+        if (!m_dataDir.empty()) {
+            OpenNewTabPath(m_dataDir.wstring(), true);
+        }
+        break;
+    default:
+        break;
+    }
+
+    if (saveConfig && !m_configPath.empty()) {
+        SaveAppConfigAtomic(m_configPath, m_config);
     }
 }
 
@@ -1397,6 +1509,11 @@ LRESULT MainWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
         m_ipcServer.ProcessPendingRequests();
         return 0;
 
+    case WM_APP_WIN_E:
+        BringToForeground();
+        OpenNewTab(nullptr, true);
+        return 0;
+
     case WM_CLOSE:
         KillTimer(m_hwnd, kSessionSaveTimerId);
         SaveSessionNow();
@@ -1407,6 +1524,7 @@ LRESULT MainWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
         KillTimer(m_hwnd, kSessionSaveTimerId);
         m_bookmarkMenu.DismissAll();
         m_ipcServer.Stop();
+        m_winEHook.Uninstall();
         m_mouseHook.Uninstall();
         m_bookmarkBar.Destroy();
         for (auto& tab : m_tabs) {

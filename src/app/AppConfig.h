@@ -20,6 +20,9 @@ struct AppConfig {
     bool double_click_tabbar_new_tab = true;
     bool restore_last_session = true;
     bool close_menu_on_middle_click = false;
+
+    // M4 optional integration (default OFF)
+    bool intercept_win_e = false;
 };
 
 AppConfig LoadAppConfig(const std::filesystem::path& path);
