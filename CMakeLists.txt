@@ -103,3 +103,15 @@ add_executable(etab_m2_test
   resources/app.manifest
 )
 target_link_libraries(etab_m2_test PRIVATE etab_core)
+
+add_executable(etab_m3_test
+  tests/m3_ipc_test.cpp
+  resources/app.manifest
+)
+target_link_libraries(etab_m3_test PRIVATE etab_core)
+
+add_executable(etab_m4_test
+  tests/m4_integration_test.cpp
+  resources/app.manifest
+)
+target_link_libraries(etab_m4_test PRIVATE etab_core psapi)

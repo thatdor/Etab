@@ -60,6 +60,7 @@ public:
 
     PCIDLIST_ABSOLUTE CurrentPidl() const noexcept { return m_currentPidl.get(); }
     std::wstring CurrentFileSystemPath() const;
+    std::wstring SelectedItemName() const;
     const std::wstring& Title() const noexcept { return m_title; }
     const std::wstring& AddressPath() const noexcept { return m_addressPath; }
     HICON Icon() const noexcept { return m_icon.get(); }
@@ -73,6 +74,10 @@ public:
     bool IsStatusBarVisible() const override { return m_showStatusBar; }
 
 private:
+    static constexpr UINT_PTR kPendingSelectTimerId = 1;
+
+    void TryApplyPendingSelection();
+    void ClearPendingSelection();
     void RefreshMetadataFromPidl(PCIDLIST_ABSOLUTE pidl);
     static void EnsureContainerClassRegistered(HINSTANCE hInst);
     static LRESULT CALLBACK ContainerWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
@@ -96,6 +101,7 @@ private:
     bool m_visible = false;
     uint32_t m_navCompleteCount = 0;
     std::wstring m_pendingSelectFilePath;
+    int m_pendingSelectRetries = 0;
 };
 
 }  // namespace etab

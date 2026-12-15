@@ -177,24 +177,36 @@ void IpcServer::PipeListenerLoop(std::wstring pipeName) {
     wil::unique_event ioEvent;
     ioEvent.create(wil::EventOptions::ManualReset);
 
-    while (m_running.load(std::memory_order_acquire)) {
-        HANDLE hPipe = CreateNamedPipeW(
-            pipeName.c_str(),
-            PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
-            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
-            PIPE_UNLIMITED_INSTANCES,
-            kMaxRequestBytes,
-            kMaxRequestBytes,
-            0,
-            nullptr);
-        if (hPipe == INVALID_HANDLE_VALUE) {
-            if (WaitForSingleObject(m_stopEvent, 100) == WAIT_OBJECT_0) {
-                break;
-            }
-            continue;
-        }
-        wil::unique_hfile pipeGuard(hPipe);
+    wil::unique_hfile currentPipe(CreateNamedPipeW(
+        pipeName.c_str(),
+        PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
+        PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+        PIPE_UNLIMITED_INSTANCES,
+        kMaxRequestBytes,
+        kMaxRequestBytes,
+        0,
+        nullptr));
 
+    while (m_running.load(std::memory_order_acquire)) {
+        if (!currentPipe.is_valid()) {
+            currentPipe.reset(CreateNamedPipeW(
+                pipeName.c_str(),
+                PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
+                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+                PIPE_UNLIMITED_INSTANCES,
+                kMaxRequestBytes,
+                kMaxRequestBytes,
+                0,
+                nullptr));
+            if (!currentPipe.is_valid()) {
+                if (WaitForSingleObject(m_stopEvent, 50) == WAIT_OBJECT_0) {
+                    break;
+                }
+                continue;
+            }
+        }
+
+        HANDLE hPipe = currentPipe.get();
         ResetEvent(ioEvent.get());
         OVERLAPPED ov{};
         ov.hEvent = ioEvent.get();
@@ -211,9 +223,11 @@ void IpcServer::PipeListenerLoop(std::wstring pipeName) {
                 }
                 DWORD dummy = 0;
                 if (!GetOverlappedResult(hPipe, &ov, &dummy, FALSE)) {
+                    currentPipe.reset();
                     continue;
                 }
             } else if (err != ERROR_PIPE_CONNECTED) {
+                currentPipe.reset();
                 continue;
             }
         }
@@ -221,6 +235,18 @@ void IpcServer::PipeListenerLoop(std::wstring pipeName) {
         if (!m_running.load(std::memory_order_acquire)) {
             break;
         }
+
+        // Pre-create the next listening instance before handling/disconnecting the
+        // current client so back-to-back callers never hit ERROR_FILE_NOT_FOUND.
+        wil::unique_hfile nextPipe(CreateNamedPipeW(
+            pipeName.c_str(),
+            PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
+            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+            PIPE_UNLIMITED_INSTANCES,
+            kMaxRequestBytes,
+            kMaxRequestBytes,
+            0,
+            nullptr));
 
         // Read single UTF-8 JSON line from client.
         std::string reqLine;
@@ -287,6 +313,7 @@ void IpcServer::PipeListenerLoop(std::wstring pipeName) {
         }
 
         DisconnectNamedPipe(hPipe);
+        currentPipe = std::move(nextPipe);
     }
 }
 
@@ -294,20 +321,40 @@ bool IpcServer::SendCommandToPipe(const std::wstring& pipeName,
                                   const std::string& jsonLine,
                                   std::string* outResponse,
                                   DWORD timeoutMs) {
-    if (!WaitNamedPipeW(pipeName.c_str(), timeoutMs)) {
-        return false;
-    }
+    const ULONGLONG deadline = GetTickCount64() + timeoutMs;
+    wil::unique_hfile hPipe;
 
-    wil::unique_hfile hPipe(CreateFileW(
-        pipeName.c_str(),
-        GENERIC_READ | GENERIC_WRITE,
-        0,
-        nullptr,
-        OPEN_EXISTING,
-        0,
-        nullptr));
-    if (!hPipe.is_valid()) {
-        return false;
+    for (;;) {
+        hPipe.reset(CreateFileW(
+            pipeName.c_str(),
+            GENERIC_READ | GENERIC_WRITE,
+            0,
+            nullptr,
+            OPEN_EXISTING,
+            0,
+            nullptr));
+        if (hPipe.is_valid()) {
+            break;
+        }
+
+        const DWORD err = GetLastError();
+        const ULONGLONG now = GetTickCount64();
+        if (now >= deadline) {
+            return false;
+        }
+        const DWORD remaining = static_cast<DWORD>(deadline - now);
+
+        if (err == ERROR_PIPE_BUSY) {
+            if (!WaitNamedPipeW(pipeName.c_str(), std::min<DWORD>(remaining, 250))) {
+                if (GetTickCount64() >= deadline) {
+                    return false;
+                }
+            }
+        } else if (err == ERROR_FILE_NOT_FOUND) {
+            Sleep(10);
+        } else {
+            return false;
+        }
     }
 
     std::string payload = jsonLine;
