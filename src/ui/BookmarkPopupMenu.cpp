@@ -3,6 +3,7 @@
 #include <windowsx.h>
 
 #include <algorithm>
+#include <cmath>
 
 namespace etab {
 namespace {
@@ -12,8 +13,14 @@ constexpr UINT kMsgIconReady = WM_APP + 21;
 
 }  // namespace
 
-BookmarkPopupMenu::BookmarkPopupMenu(BookmarkMenuController* controller, size_t depth)
-    : m_controller(controller), m_depth(depth) {}
+BookmarkPopupMenu::BookmarkPopupMenu(BookmarkMenuController* controller,
+                                     size_t depth,
+                                     std::string parentFolderId,
+                                     size_t indexOffset)
+    : m_controller(controller),
+      m_depth(depth),
+      m_parentFolderId(std::move(parentFolderId)),
+      m_indexOffset(indexOffset) {}
 
 BookmarkPopupMenu::~BookmarkPopupMenu() {
     Destroy();
@@ -177,9 +184,42 @@ void BookmarkPopupMenu::Destroy() {
     m_hwnd = nullptr;
 }
 
+void BookmarkPopupMenu::RebindItems(std::vector<const BookmarkNode*> items) {
+    m_items = std::move(items);
+    m_hoverIndex = -1;
+    m_openChildIndex = -1;
+    if (m_hwnd && IsWindow(m_hwnd)) {
+        RECT winRc{};
+        GetWindowRect(m_hwnd, &winRc);
+        RECT newRc{};
+        ComputeGeometry(POINT{winRc.left, winRc.top}, nullptr, newRc);
+        SetWindowPos(
+            m_hwnd,
+            nullptr,
+            newRc.left,
+            newRc.top,
+            newRc.right - newRc.left,
+            newRc.bottom - newRc.top,
+            SWP_NOZORDER | SWP_NOACTIVATE);
+        InvalidateRect(m_hwnd, nullptr, FALSE);
+    }
+}
+
 void BookmarkPopupMenu::Repaint() {
     if (m_hwnd && IsWindow(m_hwnd)) {
         InvalidateRect(m_hwnd, nullptr, FALSE);
+    }
+}
+
+void BookmarkPopupMenu::ClearDragFeedback() {
+    const bool hadFeedback = (m_dropLineY >= 0 || m_dropHighlightRow >= 0 || m_dropIntoEmpty);
+    m_dropLineY = -1;
+    m_dropHighlightRow = -1;
+    m_dropInsertIndex = -1;
+    m_dropTargetFolderId.clear();
+    m_dropIntoEmpty = false;
+    if (hadFeedback) {
+        Repaint();
     }
 }
 
@@ -223,7 +263,7 @@ void BookmarkPopupMenu::Paint(HDC hdc) {
     HGDIOBJ oldBmp = SelectObject(memDc, memBmp);
     HGDIOBJ oldFont = m_font ? SelectObject(memDc, m_font.get()) : nullptr;
 
-    HBRUSH bgBrush = CreateSolidBrush(RGB(255, 255, 255));
+    HBRUSH bgBrush = CreateSolidBrush(m_dropIntoEmpty ? RGB(210, 227, 252) : RGB(255, 255, 255));
     FillRect(memDc, &rc, bgBrush);
     DeleteObject(bgBrush);
 
@@ -248,8 +288,13 @@ void BookmarkPopupMenu::Paint(HDC hdc) {
             if (!item) continue;
 
             RECT ir = ItemRect(i);
+            const bool isDropTargetRow = (static_cast<int>(i) == m_dropHighlightRow);
             const bool activeRow = (static_cast<int>(i) == m_hoverIndex || static_cast<int>(i) == m_openChildIndex);
-            if (activeRow) {
+            if (isDropTargetRow) {
+                HBRUSH hi = CreateSolidBrush(RGB(210, 227, 252));
+                FillRect(memDc, &ir, hi);
+                DeleteObject(hi);
+            } else if (activeRow) {
                 HBRUSH hi = CreateSolidBrush(RGB(232, 240, 254));
                 FillRect(memDc, &ir, hi);
                 DeleteObject(hi);
@@ -288,6 +333,15 @@ void BookmarkPopupMenu::Paint(HDC hdc) {
                 DrawTextW(memDc, L"\u203A", 1, &ar, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
             }
         }
+    }
+
+    if (m_dropLineY >= 0) {
+        HPEN insPen = CreatePen(PS_SOLID, std::max(2, Scale(2)), RGB(26, 115, 232));
+        HGDIOBJ prevPen = SelectObject(memDc, insPen);
+        MoveToEx(memDc, Scale(6), m_dropLineY, nullptr);
+        LineTo(memDc, w - Scale(6), m_dropLineY);
+        SelectObject(memDc, prevPen);
+        DeleteObject(insPen);
     }
 
     BitBlt(hdc, 0, 0, w, h, memDc, 0, 0, SRCCOPY);
@@ -367,6 +421,24 @@ LRESULT BookmarkPopupMenu::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam)
             m_trackingMouse = true;
         }
         POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+
+        if (m_mouseDownIndex >= 0 && (wParam & MK_LBUTTON) && !m_dragNodeId.empty() && m_controller) {
+            if (!m_dragging) {
+                const int thresh = std::max(5, GetSystemMetrics(SM_CYDRAG));
+                if (std::abs(pt.x - m_dragStartPt.x) >= thresh ||
+                    std::abs(pt.y - m_dragStartPt.y) >= thresh) {
+                    m_dragging = true;
+                    SetCapture(m_hwnd);
+                }
+            }
+            if (m_dragging) {
+                POINT screenPt = pt;
+                ClientToScreen(m_hwnd, &screenPt);
+                m_controller->HandleDragMove(m_dragNodeId, screenPt);
+                return 0;
+            }
+        }
+
         const int hit = HitTestIndex(pt);
         if (hit != m_hoverIndex) {
             m_hoverIndex = hit;
@@ -402,14 +474,54 @@ LRESULT BookmarkPopupMenu::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam)
         }
         return 0;
 
-    case WM_LBUTTONUP: {
+    case WM_LBUTTONDOWN: {
         POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
         const int hit = HitTestIndex(pt);
         if (hit >= 0) {
+            if (const BookmarkNode* item = ItemAt(static_cast<size_t>(hit))) {
+                m_mouseDownIndex = hit;
+                m_dragging = false;
+                m_dragNodeId = item->id;
+                m_dragStartPt = pt;
+            }
+        }
+        return 0;
+    }
+
+    case WM_LBUTTONUP: {
+        const bool wasDragging = m_dragging;
+        const int downIdx = m_mouseDownIndex;
+        const std::string dragId = std::move(m_dragNodeId);
+        m_mouseDownIndex = -1;
+        m_dragging = false;
+        m_dragNodeId.clear();
+
+        if (wasDragging) {
+            POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+            ClientToScreen(m_hwnd, &pt);
+            ReleaseCapture();
+            if (m_controller) {
+                m_controller->HandleDragDrop(dragId, pt);
+            }
+            return 0;
+        }
+
+        POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+        const int hit = HitTestIndex(pt);
+        if (hit >= 0 && hit == downIdx) {
             TriggerItemLeftClick(static_cast<size_t>(hit));
         }
         return 0;
     }
+
+    case WM_CAPTURECHANGED:
+        m_mouseDownIndex = -1;
+        m_dragging = false;
+        m_dragNodeId.clear();
+        if (m_controller) {
+            m_controller->ClearAllDragFeedback();
+        }
+        return 0;
 
     case WM_MBUTTONUP: {
         POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
@@ -453,7 +565,9 @@ bool BookmarkMenuController::Show(HWND ownerHwnd,
                                   std::vector<const BookmarkNode*> items,
                                   IconCache* iconCache,
                                   bool closeOnMiddleClick,
-                                  BookmarkPopupCallbacks callbacks) {
+                                  BookmarkPopupCallbacks callbacks,
+                                  std::string parentFolderId,
+                                  size_t indexOffset) {
     DismissAll();
 
     m_ownerHwnd = ownerHwnd;
@@ -462,7 +576,8 @@ bool BookmarkMenuController::Show(HWND ownerHwnd,
     m_closeOnMiddleClick = closeOnMiddleClick;
     m_callbacks = std::move(callbacks);
 
-    auto root = std::make_unique<BookmarkPopupMenu>(this, 0);
+    auto root = std::make_unique<BookmarkPopupMenu>(
+        this, 0, std::move(parentFolderId), indexOffset);
     if (!root->Create(ownerHwnd, screenPos, anchorRect, m_dpi, std::move(items), iconCache)) {
         return false;
     }
@@ -485,13 +600,16 @@ void BookmarkMenuController::DismissFromDepth(size_t depth) {
 }
 
 void BookmarkMenuController::OpenSubmenu(size_t parentDepth,
-                                         size_t /*itemIndex*/,
+                                         size_t itemIndex,
                                          const BookmarkNode* folderNode,
                                          RECT itemScreenRect) {
     if (!folderNode || folderNode->type != BookmarkNodeType::Folder) {
         return;
     }
     DismissFromDepth(parentDepth + 1);
+    if (parentDepth < m_menus.size() && m_menus[parentDepth]) {
+        m_menus[parentDepth]->m_openChildIndex = static_cast<int>(itemIndex);
+    }
 
     std::vector<const BookmarkNode*> childItems;
     childItems.reserve(folderNode->children.size());
@@ -500,7 +618,7 @@ void BookmarkMenuController::OpenSubmenu(size_t parentDepth,
     }
 
     POINT pos{itemScreenRect.right - 2, itemScreenRect.top - 4};
-    auto sub = std::make_unique<BookmarkPopupMenu>(this, parentDepth + 1);
+    auto sub = std::make_unique<BookmarkPopupMenu>(this, parentDepth + 1, folderNode->id, 0);
     if (sub->Create(m_ownerHwnd, pos, &itemScreenRect, m_dpi, std::move(childItems), m_iconCache)) {
         m_menus.push_back(std::move(sub));
     }
@@ -527,6 +645,188 @@ bool BookmarkMenuController::IsPointInAnyMenu(POINT screenPt) const noexcept {
         }
     }
     return false;
+}
+
+void BookmarkMenuController::ClearAllDragFeedback() {
+    for (auto& m : m_menus) {
+        if (m) {
+            m->ClearDragFeedback();
+        }
+    }
+    if (m_callbacks.onExternalDragCancel) {
+        m_callbacks.onExternalDragCancel();
+    }
+}
+
+bool BookmarkMenuController::UpdateDragOver(const std::string& dragNodeId, POINT screenPt) {
+    int targetDepth = -1;
+    for (size_t i = m_menus.size(); i-- > 0;) {
+        if (!m_menus[i] || !m_menus[i]->Hwnd()) continue;
+        RECT rc{};
+        if (GetWindowRect(m_menus[i]->Hwnd(), &rc) && PtInRect(&rc, screenPt)) {
+            targetDepth = static_cast<int>(i);
+            break;
+        }
+    }
+
+    if (targetDepth < 0) {
+        for (auto& m : m_menus) {
+            if (m) m->ClearDragFeedback();
+        }
+        return false;
+    }
+
+    for (size_t i = 0; i < m_menus.size(); ++i) {
+        if (static_cast<int>(i) != targetDepth && m_menus[i]) {
+            m_menus[i]->ClearDragFeedback();
+        }
+    }
+
+    BookmarkPopupMenu* menu = m_menus[static_cast<size_t>(targetDepth)].get();
+    if (!menu || !menu->Hwnd()) {
+        return false;
+    }
+
+    POINT clientPt = screenPt;
+    ScreenToClient(menu->Hwnd(), &clientPt);
+
+    menu->m_dropLineY = -1;
+    menu->m_dropHighlightRow = -1;
+    menu->m_dropIntoEmpty = false;
+
+    if (menu->m_items.empty()) {
+        menu->m_dropTargetFolderId = menu->m_parentFolderId;
+        menu->m_dropInsertIndex = 0;
+        menu->m_dropIntoEmpty = true;
+        menu->Repaint();
+        return true;
+    }
+
+    int row = menu->HitTestIndex(clientPt);
+    if (row < 0) {
+        const RECT firstRc = menu->ItemRect(0);
+        row = (clientPt.y < firstRc.top) ? 0 : static_cast<int>(menu->m_items.size() - 1);
+    }
+
+    const RECT ir = menu->ItemRect(static_cast<size_t>(row));
+    const BookmarkNode* item = menu->ItemAt(static_cast<size_t>(row));
+    const int relY = clientPt.y - ir.top;
+    const int rowH = std::max<int>(1, ir.bottom - ir.top);
+
+    bool canDropInto = false;
+    if (item && item->type == BookmarkNodeType::Folder && !dragNodeId.empty()) {
+        canDropInto = !(m_callbacks.isDescendantOrSelf && m_callbacks.isDescendantOrSelf(dragNodeId, item->id));
+    }
+
+    if (canDropInto && relY >= rowH / 4 && relY <= (rowH * 3) / 4) {
+        menu->m_dropHighlightRow = row;
+        menu->m_dropTargetFolderId = item->id;
+        menu->m_dropInsertIndex = -1;
+        menu->Repaint();
+
+        // Auto-expand hovered subfolder during drag so user can drop into nested folders.
+        if (menu->m_openChildIndex != row) {
+            RECT itemScreenRc = ir;
+            MapWindowPoints(menu->Hwnd(), nullptr, reinterpret_cast<POINT*>(&itemScreenRc), 2);
+            OpenSubmenu(static_cast<size_t>(targetDepth), static_cast<size_t>(row), item, itemScreenRc);
+        }
+        return true;
+    }
+
+    if (relY < rowH / 2) {
+        menu->m_dropLineY = ir.top;
+        menu->m_dropTargetFolderId = menu->m_parentFolderId;
+        menu->m_dropInsertIndex = static_cast<int>(menu->m_indexOffset) + row;
+    } else {
+        menu->m_dropLineY = ir.bottom;
+        menu->m_dropTargetFolderId = menu->m_parentFolderId;
+        menu->m_dropInsertIndex = static_cast<int>(menu->m_indexOffset) + row + 1;
+    }
+    menu->Repaint();
+    return true;
+}
+
+bool BookmarkMenuController::CommitDragDrop(const std::string& dragNodeId, POINT screenPt) {
+    if (!UpdateDragOver(dragNodeId, screenPt)) {
+        return false;
+    }
+
+    for (size_t i = m_menus.size(); i-- > 0;) {
+        BookmarkPopupMenu* menu = m_menus[i].get();
+        if (!menu || !menu->Hwnd()) continue;
+        RECT rc{};
+        if (!GetWindowRect(menu->Hwnd(), &rc) || !PtInRect(&rc, screenPt)) continue;
+
+        if (menu->m_dropLineY >= 0 || menu->m_dropHighlightRow >= 0 || menu->m_dropIntoEmpty) {
+            const std::string targetFolderId = menu->m_dropTargetFolderId;
+            const int targetIndex = menu->m_dropInsertIndex;
+            for (auto& m : m_menus) {
+                if (m) m->ClearDragFeedback();
+            }
+            if (m_callbacks.onMoveNode) {
+                return m_callbacks.onMoveNode(dragNodeId, targetFolderId, targetIndex);
+            }
+            return false;
+        }
+    }
+    return false;
+}
+
+void BookmarkMenuController::HandleDragMove(const std::string& dragNodeId, POINT screenPt) {
+    if (UpdateDragOver(dragNodeId, screenPt)) {
+        if (m_callbacks.onExternalDragCancel) {
+            m_callbacks.onExternalDragCancel();
+        }
+        return;
+    }
+    if (m_callbacks.onExternalDragMove) {
+        m_callbacks.onExternalDragMove(dragNodeId, screenPt);
+    }
+}
+
+void BookmarkMenuController::HandleDragDrop(const std::string& dragNodeId, POINT screenPt) {
+    if (CommitDragDrop(dragNodeId, screenPt)) {
+        if (m_callbacks.onExternalDragCancel) {
+            m_callbacks.onExternalDragCancel();
+        }
+        return;
+    }
+    ClearAllDragFeedback();
+    if (m_callbacks.onExternalDragDrop) {
+        m_callbacks.onExternalDragDrop(dragNodeId, screenPt);
+    }
+}
+
+void BookmarkMenuController::RefreshFromModel(const BookmarkModel* model) {
+    if (!model) {
+        DismissAll();
+        return;
+    }
+    for (size_t i = 0; i < m_menus.size(); ++i) {
+        BookmarkPopupMenu* menu = m_menus[i].get();
+        if (!menu) {
+            DismissFromDepth(i);
+            break;
+        }
+        std::vector<const BookmarkNode*> items;
+        if (menu->m_parentFolderId.empty()) {
+            const auto& roots = model->Roots();
+            const size_t start = std::min(menu->m_indexOffset, roots.size());
+            for (size_t r = start; r < roots.size(); ++r) {
+                items.push_back(&roots[r]);
+            }
+        } else {
+            const BookmarkNode* folder = model->FindNode(menu->m_parentFolderId);
+            if (!folder || folder->type != BookmarkNodeType::Folder) {
+                DismissFromDepth(i);
+                break;
+            }
+            for (const auto& c : folder->children) {
+                items.push_back(&c);
+            }
+        }
+        menu->RebindItems(std::move(items));
+    }
 }
 
 void BookmarkMenuController::NotifyIconsUpdated() {

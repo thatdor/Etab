@@ -138,6 +138,24 @@ bool DeleteNodeRecursive(std::vector<BookmarkNode>& nodes, const std::string& id
     return false;
 }
 
+bool FindParentListRecursive(std::vector<BookmarkNode>& nodes,
+                             const std::string& id,
+                             std::vector<BookmarkNode>** outList,
+                             size_t* outIndex) {
+    for (size_t i = 0; i < nodes.size(); ++i) {
+        if (nodes[i].id == id) {
+            *outList = &nodes;
+            *outIndex = i;
+            return true;
+        }
+        if (nodes[i].type == BookmarkNodeType::Folder &&
+            FindParentListRecursive(nodes[i].children, id, outList, outIndex)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 bool ContainsPathRecursive(const std::vector<BookmarkNode>& nodes, const std::wstring& normTarget) {
     for (const auto& n : nodes) {
         if (n.type == BookmarkNodeType::Bookmark) {
@@ -396,6 +414,88 @@ bool BookmarkModel::UpdateBookmark(const std::string& id, std::wstring newTitle,
 
 bool BookmarkModel::DeleteNode(const std::string& id) {
     return DeleteNodeRecursive(m_roots, id);
+}
+
+bool BookmarkModel::IsDescendantOrSelf(const std::string& ancestorId,
+                                       const std::string& candidateId) const {
+    if (ancestorId.empty() || candidateId.empty()) {
+        return false;
+    }
+    if (ancestorId == candidateId) {
+        return true;
+    }
+    const BookmarkNode* ancestor = FindNode(ancestorId);
+    if (!ancestor || ancestor->type != BookmarkNodeType::Folder) {
+        return false;
+    }
+    return FindNodeConstRecursive(ancestor->children, candidateId) != nullptr;
+}
+
+bool BookmarkModel::MoveNode(const std::string& nodeId,
+                             const std::string& targetParentFolderId,
+                             int targetIndex) {
+    if (nodeId.empty()) {
+        return false;
+    }
+    if (!targetParentFolderId.empty()) {
+        if (IsDescendantOrSelf(nodeId, targetParentFolderId)) {
+            return false;
+        }
+        const BookmarkNode* targetFolder = FindNode(targetParentFolderId);
+        if (!targetFolder || targetFolder->type != BookmarkNodeType::Folder) {
+            return false;
+        }
+    }
+
+    std::vector<BookmarkNode>* sourceList = nullptr;
+    size_t sourceIndex = 0;
+    if (!FindParentListRecursive(m_roots, nodeId, &sourceList, &sourceIndex) || !sourceList) {
+        return false;
+    }
+
+    std::vector<BookmarkNode>* checkTargetList = &m_roots;
+    if (!targetParentFolderId.empty()) {
+        BookmarkNode* tf = FindNode(targetParentFolderId);
+        if (!tf || tf->type != BookmarkNodeType::Folder) {
+            return false;
+        }
+        checkTargetList = &tf->children;
+    }
+
+    const int srcCount = static_cast<int>(sourceList->size());
+    if (sourceList == checkTargetList) {
+        int effTarget = (targetIndex < 0 || targetIndex > srcCount) ? srcCount : targetIndex;
+        if (effTarget == static_cast<int>(sourceIndex) ||
+            effTarget == static_cast<int>(sourceIndex) + 1) {
+            return false;
+        }
+        if (static_cast<int>(sourceIndex) < effTarget) {
+            --effTarget;
+        }
+        BookmarkNode moved = std::move((*sourceList)[sourceIndex]);
+        sourceList->erase(sourceList->begin() + static_cast<ptrdiff_t>(sourceIndex));
+        const int clamped = std::clamp(effTarget, 0, static_cast<int>(sourceList->size()));
+        sourceList->insert(sourceList->begin() + clamped, std::move(moved));
+        return true;
+    }
+
+    BookmarkNode moved = std::move((*sourceList)[sourceIndex]);
+    sourceList->erase(sourceList->begin() + static_cast<ptrdiff_t>(sourceIndex));
+
+    std::vector<BookmarkNode>* destList = &m_roots;
+    if (!targetParentFolderId.empty()) {
+        BookmarkNode* tf = FindNode(targetParentFolderId);
+        if (!tf || tf->type != BookmarkNodeType::Folder) {
+            m_roots.push_back(std::move(moved));
+            return false;
+        }
+        destList = &tf->children;
+    }
+
+    const int destCount = static_cast<int>(destList->size());
+    const int clamped = (targetIndex < 0 || targetIndex > destCount) ? destCount : targetIndex;
+    destList->insert(destList->begin() + clamped, std::move(moved));
+    return true;
 }
 
 bool BookmarkModel::ContainsPath(std::wstring_view path) const {

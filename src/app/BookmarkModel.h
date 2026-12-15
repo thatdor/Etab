@@ -43,6 +43,8 @@ public:
     bool RenameNode(const std::string& id, std::wstring newTitle);
     bool UpdateBookmark(const std::string& id, std::wstring newTitle, std::wstring newPath);
     bool DeleteNode(const std::string& id);
+    bool IsDescendantOrSelf(const std::string& ancestorId, const std::string& candidateId) const;
+    bool MoveNode(const std::string& nodeId, const std::string& targetParentFolderId, int targetIndex);
 
     bool ContainsPath(std::wstring_view path) const;
     bool RemoveByPath(std::wstring_view path);

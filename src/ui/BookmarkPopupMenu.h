@@ -17,13 +17,21 @@ struct BookmarkPopupCallbacks {
     std::function<void(const std::wstring& path)> onOpenCurrentTab;
     std::function<void(const std::wstring& path)> onOpenNewTabBackground;
     std::function<void(const std::string& nodeId, POINT screenPt)> onContextMenu;
+    std::function<bool(const std::string& nodeId, const std::string& targetParentFolderId, int targetIndex)> onMoveNode;
+    std::function<void(const std::string& nodeId, POINT screenPt)> onExternalDragMove;
+    std::function<bool(const std::string& nodeId, POINT screenPt)> onExternalDragDrop;
+    std::function<void()> onExternalDragCancel;
+    std::function<bool(const std::string& ancestorId, const std::string& candidateId)> isDescendantOrSelf;
 };
 
 class BookmarkMenuController;
 
 class BookmarkPopupMenu {
 public:
-    BookmarkPopupMenu(BookmarkMenuController* controller, size_t depth);
+    BookmarkPopupMenu(BookmarkMenuController* controller,
+                      size_t depth,
+                      std::string parentFolderId = {},
+                      size_t indexOffset = 0);
     ~BookmarkPopupMenu();
 
     BookmarkPopupMenu(const BookmarkPopupMenu&) = delete;
@@ -40,6 +48,9 @@ public:
     HWND Hwnd() const noexcept { return m_hwnd; }
     size_t ItemCount() const noexcept { return m_items.size(); }
     const BookmarkNode* ItemAt(size_t index) const noexcept;
+    const std::string& ParentFolderId() const noexcept { return m_parentFolderId; }
+    size_t IndexOffset() const noexcept { return m_indexOffset; }
+    void RebindItems(std::vector<const BookmarkNode*> items);
     void Repaint();
 
 private:
@@ -53,6 +64,7 @@ private:
     void Paint(HDC hdc);
     void TriggerItemLeftClick(size_t index);
     void TriggerItemMiddleClick(size_t index);
+    void ClearDragFeedback();
 
     static void EnsureClassRegistered(HINSTANCE hInst);
     static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
@@ -60,6 +72,9 @@ private:
 
     BookmarkMenuController* m_controller = nullptr;
     size_t m_depth = 0;
+    std::string m_parentFolderId;
+    size_t m_indexOffset = 0;
+
     HWND m_hwnd = nullptr;
     UINT m_dpi = 96;
     wil::unique_hfont m_font;
@@ -72,6 +87,19 @@ private:
     int m_hoverIndex = -1;
     int m_openChildIndex = -1;
     bool m_trackingMouse = false;
+
+    // Drag tracking (reordering & cross-folder move)
+    int m_mouseDownIndex = -1;
+    bool m_dragging = false;
+    std::string m_dragNodeId;
+    POINT m_dragStartPt{};
+
+    // Drop feedback state
+    int m_dropLineY = -1;
+    int m_dropHighlightRow = -1;
+    int m_dropInsertIndex = -1;
+    std::string m_dropTargetFolderId;
+    bool m_dropIntoEmpty = false;
 };
 
 class BookmarkMenuController {
@@ -89,7 +117,9 @@ public:
               std::vector<const BookmarkNode*> items,
               IconCache* iconCache,
               bool closeOnMiddleClick,
-              BookmarkPopupCallbacks callbacks);
+              BookmarkPopupCallbacks callbacks,
+              std::string parentFolderId = {},
+              size_t indexOffset = 0);
 
     void DismissAll();
     void DismissFromDepth(size_t depth);
@@ -99,6 +129,13 @@ public:
     size_t OpenDepth() const noexcept { return m_menus.size(); }
     bool IsMenuHwnd(HWND hwnd) const noexcept;
     bool IsPointInAnyMenu(POINT screenPt) const noexcept;
+
+    bool UpdateDragOver(const std::string& dragNodeId, POINT screenPt);
+    bool CommitDragDrop(const std::string& dragNodeId, POINT screenPt);
+    void ClearAllDragFeedback();
+    void HandleDragMove(const std::string& dragNodeId, POINT screenPt);
+    void HandleDragDrop(const std::string& dragNodeId, POINT screenPt);
+    void RefreshFromModel(const BookmarkModel* model);
 
     void NotifyIconsUpdated();
 

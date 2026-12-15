@@ -1,7 +1,5 @@
 #pragma once
 
-#pragma once
-
 #include "app/AppConfig.h"
 #include "app/BookmarkModel.h"
 #include "shell/IconCache.h"
@@ -90,11 +88,12 @@ private:
 
     void ShowFolderPopup(size_t rootIndex);
     void ShowOverflowPopup();
+    BookmarkPopupCallbacks MakePopupCallbacks(const std::string& contextFolderId);
     void ShowNodeContextMenu(const std::string& nodeId, const std::string& parentFolderId, POINT screenPt);
     void OnBookmarkMutated();
 
     // Drag & drop helpers
-    void UpdateDropFeedback(POINT screenPt);
+    void UpdateDropFeedback(POINT screenPt, const std::string& dragNodeId = {});
     void ClearDropFeedback();
     bool HandleDropFiles(HDROP hDrop, POINT screenPt);
 
@@ -130,6 +129,13 @@ private:
     int m_dropInsertX = -1;
     int m_dropInsertIndex = -1;
     std::string m_dropTargetFolderId;
+
+    // Internal bookmark drag state
+    bool m_mouseDownItem = false;
+    bool m_draggingBookmark = false;
+    size_t m_pressRootIndex = 0;
+    std::string m_dragNodeId;
+    POINT m_dragStartPt{};
 };
 
 }  // namespace etab

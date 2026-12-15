@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <filesystem>
 
 namespace etab {
@@ -579,6 +580,69 @@ void BookmarkBar::UpdateTooltip(const HitResult& hit) {
     SendMessageW(m_tooltipHwnd, TTM_UPDATETIPTEXTW, 0, reinterpret_cast<LPARAM>(&ti));
 }
 
+BookmarkPopupCallbacks BookmarkBar::MakePopupCallbacks(const std::string& contextFolderId) {
+    return BookmarkPopupCallbacks{
+        .onOpenCurrentTab = m_callbacks.onOpenCurrentTab,
+        .onOpenNewTabBackground = m_callbacks.onOpenNewTabBackground,
+        .onContextMenu = [this, contextFolderId](const std::string& nodeId, POINT screenPt) {
+            ShowNodeContextMenu(nodeId, contextFolderId, screenPt);
+        },
+        .onMoveNode = [this](const std::string& nodeId, const std::string& targetFolderId, int targetIndex) -> bool {
+            if (!m_model || !m_model->MoveNode(nodeId, targetFolderId, targetIndex)) {
+                return false;
+            }
+            if (m_menuController) {
+                m_menuController->RefreshFromModel(m_model);
+            }
+            OnBookmarkMutated();
+            return true;
+        },
+        .onExternalDragMove = [this](const std::string& nodeId, POINT screenPt) {
+            if (!m_hwnd || !IsWindow(m_hwnd) || !IsWindowVisible(m_hwnd)) {
+                ClearDropFeedback();
+                return;
+            }
+            RECT barRc{};
+            GetWindowRect(m_hwnd, &barRc);
+            if (!PtInRect(&barRc, screenPt)) {
+                ClearDropFeedback();
+                return;
+            }
+            UpdateDropFeedback(screenPt, nodeId);
+        },
+        .onExternalDragDrop = [this](const std::string& nodeId, POINT screenPt) -> bool {
+            if (!m_hwnd || !IsWindow(m_hwnd) || !IsWindowVisible(m_hwnd) || !m_model) {
+                ClearDropFeedback();
+                return false;
+            }
+            RECT barRc{};
+            GetWindowRect(m_hwnd, &barRc);
+            if (!PtInRect(&barRc, screenPt)) {
+                ClearDropFeedback();
+                return false;
+            }
+            UpdateDropFeedback(screenPt, nodeId);
+            const std::string dstFolder = m_dropTargetFolderId;
+            const int dstIdx = m_dropInsertIndex;
+            ClearDropFeedback();
+            if (m_menuController) {
+                m_menuController->DismissAll();
+            }
+            if (!m_model->MoveNode(nodeId, dstFolder, dstIdx)) {
+                return false;
+            }
+            OnBookmarkMutated();
+            return true;
+        },
+        .onExternalDragCancel = [this]() {
+            ClearDropFeedback();
+        },
+        .isDescendantOrSelf = [this](const std::string& ancestorId, const std::string& candidateId) -> bool {
+            return m_model && m_model->IsDescendantOrSelf(ancestorId, candidateId);
+        },
+    };
+}
+
 void BookmarkBar::ShowFolderPopup(size_t rootIndex) {
     if (!m_model || !m_menuController || rootIndex >= m_model->Roots().size()) {
         return;
@@ -612,13 +676,9 @@ void BookmarkBar::ShowFolderPopup(size_t rootIndex) {
         std::move(items),
         m_iconCache,
         m_closeMenuOnMiddleClick,
-        BookmarkPopupCallbacks{
-            .onOpenCurrentTab = m_callbacks.onOpenCurrentTab,
-            .onOpenNewTabBackground = m_callbacks.onOpenNewTabBackground,
-            .onContextMenu = [this, folderId = folder.id](const std::string& nodeId, POINT screenPt) {
-                ShowNodeContextMenu(nodeId, folderId, screenPt);
-            },
-        });
+        MakePopupCallbacks(folder.id),
+        folder.id,
+        0);
 }
 
 void BookmarkBar::ShowOverflowPopup() {
@@ -648,13 +708,9 @@ void BookmarkBar::ShowOverflowPopup() {
         std::move(items),
         m_iconCache,
         m_closeMenuOnMiddleClick,
-        BookmarkPopupCallbacks{
-            .onOpenCurrentTab = m_callbacks.onOpenCurrentTab,
-            .onOpenNewTabBackground = m_callbacks.onOpenNewTabBackground,
-            .onContextMenu = [this](const std::string& nodeId, POINT screenPt) {
-                ShowNodeContextMenu(nodeId, "", screenPt);
-            },
-        });
+        MakePopupCallbacks(""),
+        "",
+        m_visibleCount);
 }
 
 void BookmarkBar::ShowNodeContextMenu(const std::string& nodeId,
@@ -774,7 +830,7 @@ void BookmarkBar::OnBookmarkMutated() {
     }
 }
 
-void BookmarkBar::UpdateDropFeedback(POINT screenPt) {
+void BookmarkBar::UpdateDropFeedback(POINT screenPt, const std::string& dragNodeId) {
     if (!m_hwnd || !m_model) {
         return;
     }
@@ -791,9 +847,22 @@ void BookmarkBar::UpdateDropFeedback(POINT screenPt) {
         if (lay.rootIndex >= roots.size()) continue;
         const auto& node = roots[lay.rootIndex];
         if (node.type == BookmarkNodeType::Folder && PtInRect(&lay.rect, pt)) {
-            m_dropTargetFolderId = node.id;
-            InvalidateRect(m_hwnd, nullptr, FALSE);
-            return;
+            const bool canDropInto =
+                dragNodeId.empty() || !m_model->IsDescendantOrSelf(dragNodeId, node.id);
+            if (canDropInto) {
+                if (dragNodeId.empty()) {
+                    m_dropTargetFolderId = node.id;
+                    InvalidateRect(m_hwnd, nullptr, FALSE);
+                    return;
+                }
+                const int w = std::max<int>(1, lay.rect.right - lay.rect.left);
+                const int edge = std::max<int>(Scale(8), w * 22 / 100);
+                if (pt.x > lay.rect.left + edge && pt.x < lay.rect.right - edge) {
+                    m_dropTargetFolderId = node.id;
+                    InvalidateRect(m_hwnd, nullptr, FALSE);
+                    return;
+                }
+            }
         }
     }
 
@@ -944,6 +1013,35 @@ LRESULT BookmarkBar::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             m_trackingMouse = true;
         }
         POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+
+        if (m_mouseDownItem && (wParam & MK_LBUTTON) && !m_dragNodeId.empty()) {
+            if (!m_draggingBookmark) {
+                const int thresh = std::max(5, GetSystemMetrics(SM_CXDRAG));
+                if (std::abs(pt.x - m_dragStartPt.x) >= thresh ||
+                    std::abs(pt.y - m_dragStartPt.y) >= thresh) {
+                    m_draggingBookmark = true;
+                    SetCapture(m_hwnd);
+                }
+            }
+            if (m_draggingBookmark) {
+                POINT screenPt = pt;
+                ClientToScreen(m_hwnd, &screenPt);
+                if (m_menuController && m_menuController->IsOpen() &&
+                    m_menuController->UpdateDragOver(m_dragNodeId, screenPt)) {
+                    ClearDropFeedback();
+                    return 0;
+                }
+                RECT barRc{};
+                GetWindowRect(m_hwnd, &barRc);
+                if (PtInRect(&barRc, screenPt)) {
+                    UpdateDropFeedback(screenPt, m_dragNodeId);
+                } else {
+                    ClearDropFeedback();
+                }
+                return 0;
+            }
+        }
+
         HitResult hit = HitTest(pt);
         if (hit.kind != m_hover.kind || hit.rootIndex != m_hover.rootIndex) {
             m_hover = hit;
@@ -971,21 +1069,86 @@ LRESULT BookmarkBar::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
         }
         if (hit.kind == HitKind::Item && m_model && hit.rootIndex < m_model->Roots().size()) {
             const auto& node = m_model->Roots()[hit.rootIndex];
-            if (node.type == BookmarkNodeType::Folder) {
-                ShowFolderPopup(hit.rootIndex);
-            } else {
-                if (m_menuController) {
-                    m_menuController->DismissAll();
-                }
-                if (m_callbacks.onOpenCurrentTab && !node.path.empty()) {
-                    m_callbacks.onOpenCurrentTab(node.path);
-                }
-            }
+            m_mouseDownItem = true;
+            m_draggingBookmark = false;
+            m_pressRootIndex = hit.rootIndex;
+            m_dragNodeId = node.id;
+            m_dragStartPt = pt;
         } else if (m_menuController) {
             m_menuController->DismissAll();
         }
         return 0;
     }
+
+    case WM_LBUTTONUP: {
+        const bool wasDown = m_mouseDownItem;
+        const bool wasDragging = m_draggingBookmark;
+        const size_t pressIdx = m_pressRootIndex;
+        const std::string dragId = std::move(m_dragNodeId);
+        m_mouseDownItem = false;
+        m_draggingBookmark = false;
+        m_dragNodeId.clear();
+
+        if (wasDragging) {
+            POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+            ClientToScreen(m_hwnd, &pt);
+            ReleaseCapture();
+
+            if (m_menuController && m_menuController->IsOpen() &&
+                m_menuController->IsPointInAnyMenu(pt)) {
+                m_menuController->CommitDragDrop(dragId, pt);
+                ClearDropFeedback();
+                return 0;
+            }
+
+            if (m_dragOverActive && m_model) {
+                const std::string dstFolder = m_dropTargetFolderId;
+                const int dstIdx = m_dropInsertIndex;
+                ClearDropFeedback();
+                if (m_model->MoveNode(dragId, dstFolder, dstIdx)) {
+                    if (m_menuController) {
+                        m_menuController->DismissAll();
+                    }
+                    OnBookmarkMutated();
+                }
+            } else {
+                ClearDropFeedback();
+            }
+            if (m_menuController) {
+                m_menuController->ClearAllDragFeedback();
+            }
+            return 0;
+        }
+
+        if (wasDown && m_model && pressIdx < m_model->Roots().size()) {
+            POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+            HitResult hit = HitTest(pt);
+            if (hit.kind == HitKind::Item && hit.rootIndex == pressIdx) {
+                const auto& node = m_model->Roots()[pressIdx];
+                if (node.type == BookmarkNodeType::Folder) {
+                    ShowFolderPopup(pressIdx);
+                } else {
+                    if (m_menuController) {
+                        m_menuController->DismissAll();
+                    }
+                    if (m_callbacks.onOpenCurrentTab && !node.path.empty()) {
+                        m_callbacks.onOpenCurrentTab(node.path);
+                    }
+                }
+            }
+        }
+        return 0;
+    }
+
+    case WM_CAPTURECHANGED:
+        m_mouseDownItem = false;
+        m_draggingBookmark = false;
+        m_dragNodeId.clear();
+        ClearDropFeedback();
+        if (m_menuController) {
+            m_menuController->ClearAllDragFeedback();
+        }
+        return 0;
 
     case WM_MBUTTONDOWN: {
         POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};

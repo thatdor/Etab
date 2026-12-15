@@ -376,6 +376,76 @@ int main() {
             std::printf("[PASS] OneCommander Favorites.json import & deduplication verified\n");
         }
 
+        // Verify BookmarkModel::MoveNode (bar reorder, folder vertical reorder, cross-folder move, cycle guard)
+        {
+            etab::BookmarkModel mv;
+            const std::string fa = mv.AddFolder("", -1, L"FolderA");
+            const std::string fb = mv.AddFolder("", -1, L"FolderB");
+            const std::string r1 = mv.AddBookmark("", -1, L"Root1", L"C:\\");
+            const std::string a1 = mv.AddBookmark(fa, -1, L"A1", L"C:\\Windows");
+            const std::string a2 = mv.AddBookmark(fa, -1, L"A2", L"C:\\Users");
+            const std::string faSub = mv.AddFolder(fa, -1, L"SubInA");
+
+            // 1. Reorder roots: move Root1 to index 0
+            if (!mv.MoveNode(r1, "", 0) || mv.Roots()[0].id != r1 || mv.Roots()[1].id != fa) {
+                std::printf("[FAIL] MoveNode root left reorder failed\n");
+                return 1;
+            }
+            // Move Root1 back to end (index 3)
+            if (!mv.MoveNode(r1, "", 3) || mv.Roots()[2].id != r1) {
+                std::printf("[FAIL] MoveNode root right reorder failed\n");
+                return 1;
+            }
+
+            // 2. Vertical reorder inside FolderA: move A2 above A1 (index 0)
+            const auto* pFa = mv.FindNode(fa);
+            if (!mv.MoveNode(a2, fa, 0) || !pFa || pFa->children[0].id != a2 || pFa->children[1].id != a1) {
+                std::printf("[FAIL] MoveNode vertical reorder inside folder failed\n");
+                return 1;
+            }
+
+            // 3. Cross-folder move: move A2 from FolderA into FolderB, then back to root
+            if (!mv.MoveNode(a2, fb, -1) || mv.FindNode(fb)->children.size() != 1 ||
+                mv.FindNode(fb)->children[0].id != a2 || mv.FindNode(fa)->children.size() != 2) {
+                std::printf("[FAIL] MoveNode cross-folder move failed\n");
+                return 1;
+            }
+            if (!mv.MoveNode(a2, "", 1) || mv.Roots()[1].id != a2 || !mv.FindNode(fb)->children.empty()) {
+                std::printf("[FAIL] MoveNode folder-to-root move failed\n");
+                return 1;
+            }
+
+            // 4. Cycle guard: FolderA cannot move into itself or its child SubInA
+            if (mv.MoveNode(fa, fa, 0) || mv.MoveNode(fa, faSub, 0)) {
+                std::printf("[FAIL] MoveNode cycle guard failed\n");
+                return 1;
+            }
+
+            // 5. Verify BookmarkMenuController::RefreshFromModel keeps open menu in sync
+            std::vector<const etab::BookmarkNode*> faItems;
+            for (const auto& c : mv.FindNode(fa)->children) faItems.push_back(&c);
+            etab::BookmarkMenuController mc;
+            mc.Show(
+                win.Hwnd(),
+                POINT{100, 120},
+                nullptr,
+                96,
+                std::move(faItems),
+                &win.Icons(),
+                false,
+                etab::BookmarkPopupCallbacks{},
+                fa,
+                0);
+            mv.MoveNode(faSub, fa, 0);
+            mc.RefreshFromModel(&mv);
+            if (!mc.IsOpen() || mc.OpenDepth() != 1) {
+                std::printf("[FAIL] BookmarkMenuController::RefreshFromModel failed\n");
+                return 1;
+            }
+            mc.DismissAll();
+            std::printf("[PASS] BookmarkModel::MoveNode (bar, vertical, cross-folder, cycle guard) verified\n");
+        }
+
         win.Destroy();
         PumpMessagesFor(100);
     }
