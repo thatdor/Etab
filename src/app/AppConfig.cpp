@@ -1,0 +1,175 @@
+#include "app/AppConfig.h"
+
+#include <windows.h>
+#include <nlohmann/json.hpp>
+#include <wil/resource.h>
+
+#include <algorithm>
+#include <fstream>
+#include <sstream>
+#include <string>
+
+namespace etab {
+namespace {
+
+std::string WideToUtf8(const std::wstring& wide) {
+    if (wide.empty()) {
+        return {};
+    }
+    int len = WideCharToMultiByte(
+        CP_UTF8, 0, wide.data(), static_cast<int>(wide.size()), nullptr, 0, nullptr, nullptr);
+    if (len <= 0) {
+        return {};
+    }
+    std::string utf8(static_cast<size_t>(len), '\0');
+    WideCharToMultiByte(
+        CP_UTF8, 0, wide.data(), static_cast<int>(wide.size()), utf8.data(), len, nullptr, nullptr);
+    return utf8;
+}
+
+std::wstring Utf8ToWide(const std::string& utf8) {
+    if (utf8.empty()) {
+        return {};
+    }
+    int len = MultiByteToWideChar(
+        CP_UTF8, 0, utf8.data(), static_cast<int>(utf8.size()), nullptr, 0);
+    if (len <= 0) {
+        return {};
+    }
+    std::wstring wide(static_cast<size_t>(len), L'\0');
+    MultiByteToWideChar(
+        CP_UTF8, 0, utf8.data(), static_cast<int>(utf8.size()), wide.data(), len);
+    return wide;
+}
+
+}  // namespace
+
+AppConfig LoadAppConfig(const std::filesystem::path& path) {
+    AppConfig cfg;
+    std::error_code ec;
+    if (!std::filesystem::exists(path, ec)) {
+        return cfg;
+    }
+
+    std::ifstream ifs(path, std::ios::binary);
+    if (!ifs.is_open()) {
+        return cfg;
+    }
+
+    std::ostringstream ss;
+    ss << ifs.rdbuf();
+    const std::string content = ss.str();
+    if (content.empty()) {
+        return cfg;
+    }
+
+    try {
+        const auto j = nlohmann::json::parse(content);
+        if (!j.is_object()) {
+            return cfg;
+        }
+        if (auto it = j.find("default_path"); it != j.end() && it->is_string()) {
+            cfg.default_path = Utf8ToWide(it->get<std::string>());
+        }
+        if (auto it = j.find("show_status_bar"); it != j.end() && it->is_boolean()) {
+            cfg.show_status_bar = it->get<bool>();
+        }
+        if (auto it = j.find("max_live_tabs"); it != j.end() && it->is_number_integer()) {
+            cfg.max_live_tabs = std::max(0, it->get<int>());
+        }
+        if (auto it = j.find("closed_tab_history_limit");
+            it != j.end() && it->is_number_integer()) {
+            cfg.closed_tab_history_limit = std::clamp(it->get<int>(), 0, 256);
+        }
+        if (auto it = j.find("window_width"); it != j.end() && it->is_number_integer()) {
+            cfg.window_width = std::clamp(it->get<int>(), 480, 7680);
+        }
+        if (auto it = j.find("window_height"); it != j.end() && it->is_number_integer()) {
+            cfg.window_height = std::clamp(it->get<int>(), 360, 4320);
+        }
+        if (auto it = j.find("show_bookmark_bar"); it != j.end() && it->is_boolean()) {
+            cfg.show_bookmark_bar = it->get<bool>();
+        }
+        if (auto it = j.find("bookmark_max_width_dip"); it != j.end() && it->is_number_integer()) {
+            cfg.bookmark_max_width_dip = std::clamp(it->get<int>(), 60, 320);
+        }
+        if (auto it = j.find("double_click_blank_go_up"); it != j.end() && it->is_boolean()) {
+            cfg.double_click_blank_go_up = it->get<bool>();
+        }
+        if (auto it = j.find("double_click_tabbar_new_tab"); it != j.end() && it->is_boolean()) {
+            cfg.double_click_tabbar_new_tab = it->get<bool>();
+        }
+        if (auto it = j.find("restore_last_session"); it != j.end() && it->is_boolean()) {
+            cfg.restore_last_session = it->get<bool>();
+        }
+        if (auto it = j.find("close_menu_on_middle_click"); it != j.end() && it->is_boolean()) {
+            cfg.close_menu_on_middle_click = it->get<bool>();
+        }
+    } catch (...) {
+        return AppConfig{};
+    }
+
+    return cfg;
+}
+
+bool SaveAppConfigAtomic(const std::filesystem::path& path, const AppConfig& cfg) {
+    nlohmann::json j = {
+        {"default_path", WideToUtf8(cfg.default_path)},
+        {"show_status_bar", cfg.show_status_bar},
+        {"max_live_tabs", cfg.max_live_tabs},
+        {"closed_tab_history_limit", cfg.closed_tab_history_limit},
+        {"window_width", cfg.window_width},
+        {"window_height", cfg.window_height},
+        {"show_bookmark_bar", cfg.show_bookmark_bar},
+        {"bookmark_max_width_dip", cfg.bookmark_max_width_dip},
+        {"double_click_blank_go_up", cfg.double_click_blank_go_up},
+        {"double_click_tabbar_new_tab", cfg.double_click_tabbar_new_tab},
+        {"restore_last_session", cfg.restore_last_session},
+        {"close_menu_on_middle_click", cfg.close_menu_on_middle_click},
+    };
+    const std::string data = j.dump(2) + "\n";
+
+    std::error_code ec;
+    if (path.has_parent_path()) {
+        std::filesystem::create_directories(path.parent_path(), ec);
+    }
+
+    std::filesystem::path tmpPath = path;
+    tmpPath += L".tmp";
+
+    wil::unique_hfile hFile(CreateFileW(
+        tmpPath.c_str(),
+        GENERIC_WRITE,
+        0,
+        nullptr,
+        CREATE_ALWAYS,
+        FILE_ATTRIBUTE_NORMAL,
+        nullptr));
+    if (!hFile.is_valid()) {
+        return false;
+    }
+
+    DWORD written = 0;
+    const DWORD total = static_cast<DWORD>(data.size());
+    if (total > 0 && (!WriteFile(hFile.get(), data.data(), total, &written, nullptr) || written != total)) {
+        hFile.reset();
+        DeleteFileW(tmpPath.c_str());
+        return false;
+    }
+
+    if (!FlushFileBuffers(hFile.get())) {
+        hFile.reset();
+        DeleteFileW(tmpPath.c_str());
+        return false;
+    }
+
+    hFile.reset();
+    if (!MoveFileExW(tmpPath.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        DeleteFileW(tmpPath.c_str());
+        return false;
+    }
+
+    return true;
+}
+
+}  // namespace etab

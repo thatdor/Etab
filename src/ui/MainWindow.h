@@ -1,0 +1,137 @@
+#pragma once
+
+#include "app/AppConfig.h"
+#include "app/BookmarkModel.h"
+#include "app/SessionStore.h"
+#include "input/AcceleratorRouter.h"
+#include "input/MouseHookManager.h"
+#include "shell/IconCache.h"
+#include "shell/PidlUtils.h"
+#include "shell/TabSession.h"
+#include "ui/BookmarkBar.h"
+#include "ui/BookmarkPopupMenu.h"
+#include "ui/NavBar.h"
+#include "ui/TabStrip.h"
+
+#include <windows.h>
+
+#include <cstdint>
+#include <deque>
+#include <filesystem>
+#include <memory>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace etab {
+
+class MainWindow final : public IAcceleratorHost, public IMouseHookHost {
+public:
+    explicit MainWindow(AppConfig config, std::filesystem::path dataDir = {});
+    ~MainWindow() override;
+
+    MainWindow(const MainWindow&) = delete;
+    MainWindow& operator=(const MainWindow&) = delete;
+
+    bool Create(int nCmdShow = SW_SHOW);
+    void Destroy();
+
+    size_t OpenNewTab(PCIDLIST_ABSOLUTE pidl = nullptr, bool activate = true, bool pinned = false);
+    size_t OpenNewTabPath(std::wstring_view path, bool activate = true, bool pinned = false);
+    bool SwitchToTab(size_t index);
+    bool CloseTab(size_t index);
+    bool ReopenClosedTab();
+
+    bool ReorderTab(size_t fromIndex, size_t toIndex);
+    bool TogglePinTab(size_t index);
+    void CloseOtherTabs(size_t keepIndex);
+    void CloseTabsToRight(size_t index);
+    bool CopyTabPath(size_t index) const;
+
+    void ToggleBookmarkBar();
+    void ToggleCurrentFolderBookmark();
+
+    bool RestoreSession();
+    void SaveSessionNow();
+    bool SaveBookmarksNow();
+
+    size_t TabCount() const noexcept { return m_tabs.size(); }
+    std::optional<size_t> ActiveTabIndex() const noexcept { return m_activeIndex; }
+    TabSession* ActiveTab() const noexcept;
+    TabSession* TabAt(size_t index) const noexcept;
+
+    BookmarkModel& Bookmarks() noexcept { return m_bookmarks; }
+    BookmarkMenuController& BookmarkMenu() noexcept { return m_bookmarkMenu; }
+    IconCache& Icons() noexcept { return m_iconCache; }
+    MouseHookManager& MouseHook() noexcept { return m_mouseHook; }
+    const TabStrip& GetTabStrip() const noexcept { return m_tabStrip; }
+    const NavBar& GetNavBar() const noexcept { return m_navBar; }
+    const BookmarkBar& GetBookmarkBar() const noexcept { return m_bookmarkBar; }
+
+    HWND Hwnd() const noexcept { return m_hwnd; }
+
+    // IAcceleratorHost
+    HWND GetMainHwnd() const override { return m_hwnd; }
+    HWND GetAddressEditHwnd() const override { return m_navBar.AddressEditHwnd(); }
+    bool HandleAddressEditKey(const MSG& msg) override;
+    bool HandleAppShortcut(const MSG& msg) override;
+    bool TranslateActiveViewAccelerator(MSG& msg) override;
+
+    // IMouseHookHost
+    HWND GetActiveViewContainerHwnd() const override;
+    std::wstring GetActiveFolderFileSystemPath() const override;
+    BookmarkMenuController* GetBookmarkMenuController() override { return &m_bookmarkMenu; }
+    bool IsBlankDoubleClickGoUpEnabled() const override { return m_config.double_click_blank_go_up; }
+    void RequestGoUpFromHook() override;
+    void RequestOpenBackgroundFolderFromHook(const std::wstring& path) override;
+
+    static constexpr UINT WM_APP_GO_UP = WM_APP + 10;
+    static constexpr UINT WM_APP_OPEN_BG_FOLDER = WM_APP + 11;
+
+private:
+    size_t InsertTab(PCIDLIST_ABSOLUTE pidl, bool pinned);
+    void LayoutChildren();
+    RECT ComputeViewBounds() const;
+    void SyncUiWithActiveTab();
+    void RefreshTabStrip();
+    void OnTabStateChanged(uint64_t tabId);
+    void ShowTabContextMenu(size_t index, POINT screenPt);
+    void EnforceMaxLiveTabs();
+    bool TryHandleAddressCommand(std::wstring_view input);
+
+    void ScheduleSessionSave();
+    SessionState BuildSessionState() const;
+    void ApplyWindowPlacement(const WindowPlacementState& wp);
+
+    static void EnsureClassRegistered(HINSTANCE hInst);
+    static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
+    LRESULT HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam);
+
+    AppConfig m_config;
+    std::filesystem::path m_dataDir;
+    std::filesystem::path m_configPath;
+    std::filesystem::path m_sessionPath;
+    std::filesystem::path m_bookmarksPath;
+
+    HWND m_hwnd = nullptr;
+    UINT m_dpi = 96;
+
+    IconCache m_iconCache;
+    BookmarkModel m_bookmarks;
+    BookmarkMenuController m_bookmarkMenu;
+    MouseHookManager m_mouseHook;
+
+    TabStrip m_tabStrip;
+    NavBar m_navBar;
+    BookmarkBar m_bookmarkBar;
+
+    std::vector<std::unique_ptr<TabSession>> m_tabs;
+    std::optional<size_t> m_activeIndex;
+    std::deque<UniquePidl> m_closedTabs;
+    std::deque<std::wstring> m_pendingBgFolders;
+    uint64_t m_nextTabId = 1;
+    bool m_sessionDirty = false;
+};
+
+}  // namespace etab

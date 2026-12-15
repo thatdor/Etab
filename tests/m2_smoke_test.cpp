@@ -1,0 +1,419 @@
+#include "app/AppConfig.h"
+#include "app/BookmarkModel.h"
+#include "app/SessionStore.h"
+#include "input/AcceleratorRouter.h"
+#include "input/MouseHookManager.h"
+#include "shell/PidlUtils.h"
+#include "ui/MainWindow.h"
+
+#include <windows.h>
+#include <commctrl.h>
+#include <ole2.h>
+#include <shlobj.h>
+
+#include <chrono>
+#include <cstdio>
+#include <cwctype>
+#include <filesystem>
+#include <functional>
+#include <string>
+#include <vector>
+
+namespace {
+
+struct OleScope {
+    HRESULT hr = E_FAIL;
+    OleScope() : hr(OleInitialize(nullptr)) {}
+    ~OleScope() {
+        if (SUCCEEDED(hr)) {
+            OleUninitialize();
+        }
+    }
+};
+
+void PumpMessagesFor(DWORD ms) {
+    const ULONGLONG start = GetTickCount64();
+    MSG msg{};
+    while (GetTickCount64() - start < ms) {
+        while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+            if (msg.message == WM_QUIT) {
+                return;
+            }
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        MsgWaitForMultipleObjects(0, nullptr, FALSE, 10, QS_ALLINPUT);
+    }
+}
+
+bool PumpUntil(DWORD timeoutMs, const std::function<bool()>& pred) {
+    const ULONGLONG start = GetTickCount64();
+    MSG msg{};
+    while (!pred()) {
+        while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+            if (msg.message == WM_QUIT) {
+                return pred();
+            }
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        if (pred()) {
+            return true;
+        }
+        if (GetTickCount64() - start >= timeoutMs) {
+            return false;
+        }
+        MsgWaitForMultipleObjects(0, nullptr, FALSE, 15, QS_ALLINPUT);
+    }
+    return true;
+}
+
+HWND FindDescendantByClass(HWND root, const wchar_t* targetClass) {
+    struct Ctx {
+        const wchar_t* cls;
+        HWND found = nullptr;
+    } ctx{targetClass, nullptr};
+
+    EnumChildWindows(
+        root,
+        [](HWND hwnd, LPARAM lp) -> BOOL {
+            auto* c = reinterpret_cast<Ctx*>(lp);
+            wchar_t buf[64]{};
+            if (GetClassNameW(hwnd, buf, 64) > 0 && _wcsicmp(buf, c->cls) == 0 && IsWindowVisible(hwnd)) {
+                c->found = hwnd;
+                return FALSE;
+            }
+            return TRUE;
+        },
+        reinterpret_cast<LPARAM>(&ctx));
+
+    return ctx.found;
+}
+
+bool PathsEqualInsensitive(const std::wstring& a, const std::wstring& b) {
+    auto norm = [](std::wstring s) {
+        for (auto& ch : s) ch = static_cast<wchar_t>(std::towlower(ch));
+        while (s.size() > 3 && s.back() == L'\\') s.pop_back();
+        return s;
+    };
+    return norm(a) == norm(b);
+}
+
+}  // namespace
+
+int main() {
+    OleScope ole;
+    if (FAILED(ole.hr)) {
+        std::printf("[FAIL] OleInitialize failed\n");
+        return 1;
+    }
+
+    INITCOMMONCONTROLSEX icc{sizeof(icc), ICC_STANDARD_CLASSES | ICC_WIN95_CLASSES | ICC_BAR_CLASSES};
+    InitCommonControlsEx(&icc);
+
+    const DWORD pid = GetCurrentProcessId();
+    std::error_code ec;
+    const std::filesystem::path tempRoot = std::filesystem::temp_directory_path(ec);
+    const std::filesystem::path dataDir = tempRoot / (L"etab_m2_data_" + std::to_wstring(pid));
+    const std::filesystem::path parentDir = tempRoot / (L"etab_m2_parent_" + std::to_wstring(pid));
+    const std::filesystem::path childDir = parentDir / L"child_dir";
+    const std::filesystem::path nestedTargetDir = parentDir / L"nested_target";
+
+    std::filesystem::remove_all(dataDir, ec);
+    std::filesystem::remove_all(parentDir, ec);
+    if (!std::filesystem::create_directories(dataDir, ec) ||
+        !std::filesystem::create_directories(childDir, ec) ||
+        !std::filesystem::create_directories(nestedTargetDir, ec)) {
+        std::printf("[FAIL] Failed to prepare temp directories\n");
+        return 1;
+    }
+
+    // 1. DWM Frameless + WM_NCHITTEST + DPI Switching (100% -> 150% -> 100%)
+    {
+        etab::AppConfig cfg;
+        etab::MainWindow win(cfg, dataDir);
+        if (!win.Create(SW_SHOWNA)) {
+            std::printf("[FAIL] MainWindow::Create failed\n");
+            return 1;
+        }
+        win.OpenNewTabPath(L"C:\\", true);
+        PumpMessagesFor(150);
+
+        RECT winRc{};
+        GetWindowRect(win.Hwnd(), &winRc);
+        POINT clientOrigin{0, 0};
+        ClientToScreen(win.Hwnd(), &clientOrigin);
+        std::printf("[INFO] WindowTop=%ld, ClientOriginY=%ld\n", winRc.top, clientOrigin.y);
+        if (clientOrigin.y != winRc.top) {
+            std::printf("[FAIL] Frameless WM_NCCALCSIZE did not align client top with window top\n");
+            return 1;
+        }
+
+        // Probe empty caption drag area in TabStrip (near x = 70% of width, y = 20).
+        RECT stripRc{};
+        GetWindowRect(win.GetTabStrip().Hwnd(), &stripRc);
+        const int probeX = stripRc.left + (stripRc.right - stripRc.left) * 65 / 100;
+        const int probeY = stripRc.top + 20;
+        const LRESULT hit = SendMessageW(win.Hwnd(), WM_NCHITTEST, 0, MAKELPARAM(probeX, probeY));
+        std::printf("[INFO] WM_NCHITTEST in empty TabStrip returned %Id (HTCAPTION=%d)\n", hit, HTCAPTION);
+        if (hit != HTCAPTION) {
+            std::printf("[FAIL] Expected HTCAPTION in empty TabStrip drag area\n");
+            return 1;
+        }
+
+        // Simulate DPI change (initDpi -> initDpi + 48 -> initDpi).
+        const UINT initDpi = GetDpiForWindow(win.Hwnd());
+        const UINT higherDpi = initDpi + 48;
+        const int hInitTab = win.GetTabStrip().PreferredHeight();
+        const int hInitNav = win.GetNavBar().PreferredHeight();
+        const int hInitBm = win.GetBookmarkBar().PreferredHeight();
+
+        RECT higherRc{winRc.left, winRc.top, winRc.left + 1400, winRc.top + 900};
+        SendMessageW(win.Hwnd(), WM_DPICHANGED, MAKEWPARAM(higherDpi, higherDpi), reinterpret_cast<LPARAM>(&higherRc));
+        PumpMessagesFor(50);
+
+        const int hHigherTab = win.GetTabStrip().PreferredHeight();
+        const int hHigherNav = win.GetNavBar().PreferredHeight();
+        const int hHigherBm = win.GetBookmarkBar().PreferredHeight();
+        std::printf("[INFO] DPI %u->%u heights: Tab %d->%d, Nav %d->%d, Bm %d->%d\n",
+                    initDpi, higherDpi, hInitTab, hHigherTab, hInitNav, hHigherNav, hInitBm, hHigherBm);
+        if (hHigherTab <= hInitTab || hHigherNav <= hInitNav || hHigherBm <= hInitBm) {
+            std::printf("[FAIL] Chrome heights did not scale up on WM_DPICHANGED(%u)\n", higherDpi);
+            return 1;
+        }
+
+        SendMessageW(win.Hwnd(), WM_DPICHANGED, MAKEWPARAM(initDpi, initDpi), reinterpret_cast<LPARAM>(&winRc));
+        PumpMessagesFor(50);
+        if (win.GetTabStrip().PreferredHeight() != hInitTab) {
+            std::printf("[FAIL] Chrome height did not restore on WM_DPICHANGED(%u)\n", initDpi);
+            return 1;
+        }
+        std::printf("[PASS] DWM frameless + WM_NCHITTEST + DPI scaling verified\n");
+
+        // 2. Nested Bookmark Model + Infinite-Nesting Popup + Middle-Click Background Tab
+        etab::BookmarkModel& bm = win.Bookmarks();
+        bm.MutableRoots().clear();
+        const std::string f1 = bm.AddFolder("", -1, L"工程");
+        const std::string f2 = bm.AddFolder(f1, -1, L"子目录L1");
+        const std::string f3 = bm.AddFolder(f2, -1, L"子目录L2");
+        bm.AddBookmark(f3, -1, L"深层目标", nestedTargetDir.wstring());
+        if (!win.SaveBookmarksNow()) {
+            std::printf("[FAIL] SaveBookmarksNow failed\n");
+            return 1;
+        }
+
+        etab::BookmarkModel reloadedBm;
+        if (!reloadedBm.Load(dataDir / L"bookmarks.json") || reloadedBm.Roots().size() != 1) {
+            std::printf("[FAIL] Reloaded BookmarkModel mismatch\n");
+            return 1;
+        }
+        const auto& l3Children = reloadedBm.Roots()[0].children[0].children[0].children;
+        if (l3Children.size() != 1 || !PathsEqualInsensitive(l3Children[0].path, nestedTargetDir.wstring())) {
+            std::printf("[FAIL] 3-level nested bookmark JSON roundtrip mismatch\n");
+            return 1;
+        }
+
+        // Open nested popup chain (depth 1 -> depth 2 -> depth 3) and middle-click deep bookmark.
+        std::vector<const etab::BookmarkNode*> rootItems;
+        for (const auto& c : bm.Roots()[0].children) {
+            rootItems.push_back(&c);
+        }
+        win.BookmarkMenu().Show(
+            win.Hwnd(),
+            POINT{winRc.left + 80, winRc.top + 120},
+            nullptr,
+            96,
+            rootItems,
+            &win.Icons(),
+            false,
+            etab::BookmarkPopupCallbacks{
+                .onOpenCurrentTab = [&](const std::wstring& p) {
+                    if (auto* t = win.ActiveTab()) t->NavigateToPath(p);
+                },
+                .onOpenNewTabBackground = [&](const std::wstring& p) {
+                    win.OpenNewTabPath(p, false);
+                },
+                .onContextMenu = nullptr,
+            });
+        if (!win.BookmarkMenu().SimulateHoverOpenSubmenu(0, 0) ||
+            !win.BookmarkMenu().SimulateHoverOpenSubmenu(1, 0)) {
+            std::printf("[FAIL] Failed to expand nested bookmark submenus\n");
+            return 1;
+        }
+        const size_t tabsBeforeMid = win.TabCount();
+        const auto activeBeforeMid = win.ActiveTabIndex();
+        if (!win.BookmarkMenu().SimulateMiddleClickItem(2, 0)) {
+            std::printf("[FAIL] SimulateMiddleClickItem failed\n");
+            return 1;
+        }
+        PumpMessagesFor(100);
+        if (win.TabCount() != tabsBeforeMid + 1 || win.ActiveTabIndex() != activeBeforeMid) {
+            std::printf("[FAIL] Middle-click in nested bookmark menu did not open background tab\n");
+            return 1;
+        }
+        if (!PathsEqualInsensitive(win.TabAt(win.TabCount() - 1)->AddressPath(), nestedTargetDir.wstring())) {
+            std::printf("[FAIL] Background tab opened wrong path\n");
+            return 1;
+        }
+        win.BookmarkMenu().DismissAll();
+        std::printf("[PASS] 3-level nested bookmark persistence & middle-click background tab verified\n");
+
+        // 3. Blank Double-Click Go-Up (UIA + Hook pipeline)
+        const size_t goUpTabIdx = win.OpenNewTabPath(childDir.wstring(), true);
+        bool childReady = PumpUntil(10000, [&]() {
+            auto* t = win.TabAt(goUpTabIdx);
+            return t && t->HasCompletedNavigation() &&
+                   PathsEqualInsensitive(t->CurrentFileSystemPath(), childDir.wstring());
+        });
+        if (!childReady) {
+            std::printf("[FAIL] Timed out navigating to childDir\n");
+            return 1;
+        }
+        PumpMessagesFor(150);
+
+        HWND directUi = FindDescendantByClass(win.TabAt(goUpTabIdx)->ContainerHwnd(), L"DirectUIHWND");
+        if (!directUi) {
+            std::printf("[FAIL] Could not find DirectUIHWND inside active TabSession\n");
+            return 1;
+        }
+        RECT duiRc{};
+        GetWindowRect(directUi, &duiRc);
+        POINT blankPt{duiRc.left + (duiRc.right - duiRc.left) / 2, duiRc.bottom - 30};
+        const bool isBlank = win.MouseHook().IsPointOnBlankFileView(blankPt);
+        std::printf("[INFO] DirectUIHWND blank point (%ld,%ld) UIA isBlank=%d\n",
+                    blankPt.x, blankPt.y, isBlank ? 1 : 0);
+        if (!isBlank) {
+            std::printf("[FAIL] UIA did not recognize blank area of empty DirectUIHWND\n");
+            return 1;
+        }
+
+        const uint32_t prevNavCount = win.TabAt(goUpTabIdx)->NavigationCompleteCount();
+        win.RequestGoUpFromHook();
+        bool wentUp = PumpUntil(10000, [&]() {
+            auto* t = win.TabAt(goUpTabIdx);
+            return t && t->NavigationCompleteCount() > prevNavCount &&
+                   PathsEqualInsensitive(t->CurrentFileSystemPath(), parentDir.wstring());
+        });
+        if (!wentUp) {
+            std::printf("[FAIL] RequestGoUpFromHook did not navigate to parentDir\n");
+            return 1;
+        }
+        std::printf("[PASS] UIA blank-hit detection + Go-Up verified\n");
+
+        // 4. Pinning, Reordering, CloseOtherTabs
+        win.TogglePinTab(goUpTabIdx);
+        if (!win.TabAt(0)->IsPinned()) {
+            std::printf("[FAIL] TogglePinTab did not pin and move tab to index 0\n");
+            return 1;
+        }
+        win.OpenNewTabPath(L"C:\\Windows", true);
+        win.OpenNewTabPath(L"C:\\", true);
+        if (win.TabCount() < 4) {
+            std::printf("[FAIL] Expected >= 4 tabs before CloseOtherTabs\n");
+            return 1;
+        }
+        const size_t keepIdx = win.TabCount() - 1;
+        win.CloseOtherTabs(keepIdx);
+        // Should keep pinned tab(0) + keepIdx tab => 2 tabs total
+        if (win.TabCount() != 2 || !win.TabAt(0)->IsPinned()) {
+            std::printf("[FAIL] CloseOtherTabs did not preserve pinned tab (count=%zu)\n", win.TabCount());
+            return 1;
+        }
+        std::printf("[PASS] Tab pinning and CloseOtherTabs verified\n");
+
+        win.Destroy();
+        PumpMessagesFor(100);
+    }
+
+    // 5. Hibernation (max_live_tabs=3) + Session Persistence & Lazy Restore
+    {
+        etab::AppConfig cfg;
+        cfg.max_live_tabs = 3;
+        etab::MainWindow win(cfg, dataDir);
+        if (!win.Create(SW_SHOWNA)) {
+            std::printf("[FAIL] MainWindow::Create (hibernation test) failed\n");
+            return 1;
+        }
+
+        win.OpenNewTabPath(L"C:\\", true, true);  // pinned tab 0
+        win.OpenNewTabPath(L"C:\\Windows", true, false);
+        win.OpenNewTabPath(tempRoot.wstring(), true, false);
+        win.OpenNewTabPath(L"C:\\Users", true, false);
+        win.OpenNewTabPath(L"C:\\Program Files", true, false);
+
+        PumpMessagesFor(200);
+
+        size_t liveCount = 0;
+        for (size_t i = 0; i < win.TabCount(); ++i) {
+            if (win.TabAt(i)->IsInitialized()) {
+                ++liveCount;
+            }
+        }
+        std::printf("[INFO] Live tabs with max_live_tabs=3 across 5 tabs: %zu\n", liveCount);
+        if (liveCount > 3) {
+            std::printf("[FAIL] Hibernation did not cap live tabs to 3\n");
+            return 1;
+        }
+        if (!win.TabAt(0)->IsInitialized()) {
+            std::printf("[FAIL] Pinned tab 0 should never be hibernated\n");
+            return 1;
+        }
+
+        // Switch back to hibernated tab 1 and verify lazy re-hydration works.
+        win.SwitchToTab(1);
+        bool rehydrated = PumpUntil(10000, [&]() {
+            return win.TabAt(1)->IsInitialized() && win.TabAt(1)->HasCompletedNavigation();
+        });
+        if (!rehydrated) {
+            std::printf("[FAIL] Hibernated tab failed to re-initialize on switch\n");
+            return 1;
+        }
+
+        win.SaveSessionNow();
+        win.Destroy();
+        PumpMessagesFor(100);
+    }
+
+    {
+        etab::AppConfig cfg;
+        cfg.max_live_tabs = 16;
+        etab::MainWindow restoredWin(cfg, dataDir);
+        if (!restoredWin.Create(SW_SHOWNA)) {
+            std::printf("[FAIL] MainWindow::Create (restore test) failed\n");
+            return 1;
+        }
+        if (!restoredWin.RestoreSession()) {
+            std::printf("[FAIL] RestoreSession returned false\n");
+            return 1;
+        }
+        if (restoredWin.TabCount() != 5 || restoredWin.ActiveTabIndex() != 1 || !restoredWin.TabAt(0)->IsPinned()) {
+            std::printf("[FAIL] Restored session mismatch (count=%zu)\n", restoredWin.TabCount());
+            return 1;
+        }
+        size_t initOnRestore = 0;
+        for (size_t i = 0; i < restoredWin.TabCount(); ++i) {
+            if (restoredWin.TabAt(i)->IsInitialized()) ++initOnRestore;
+        }
+        std::printf("[INFO] Initialized tabs immediately after RestoreSession: %zu/5\n", initOnRestore);
+        if (initOnRestore != 1) {
+            std::printf("[FAIL] Lazy session restore should initialize only the active tab\n");
+            return 1;
+        }
+        std::printf("[PASS] LRU hibernation & lazy session restore verified\n");
+
+        restoredWin.Destroy();
+        PumpMessagesFor(150);
+    }
+
+    // 6. Verify temp directories can all be deleted (zero handle leaks).
+    std::filesystem::remove_all(dataDir, ec);
+    if (!RemoveDirectoryW(childDir.c_str()) ||
+        !RemoveDirectoryW(nestedTargetDir.c_str()) ||
+        !RemoveDirectoryW(parentDir.c_str())) {
+        std::printf("[FAIL] Failed to delete test directories cleanly (err=%lu)\n", GetLastError());
+        return 1;
+    }
+
+    std::printf("[PASS] All M2 smoke checks passed.\n");
+    return 0;
+}

@@ -1,0 +1,14 @@
+build/
+.vs/
+out/
+*.user
+*.pdb
+*.ilk
+*.suo
+*.ncb
+*.log
+config.json
+session.json
+bookmarks.json
+plugins/**/bin/
+plugins/**/obj/

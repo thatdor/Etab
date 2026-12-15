@@ -1,0 +1,125 @@
+#pragma once
+
+#include "app/BookmarkModel.h"
+#include "shell/IconCache.h"
+#include "ui/BookmarkPopupMenu.h"
+
+#include <windows.h>
+#include <oleidl.h>
+#include <shellapi.h>
+#include <wil/com.h>
+#include <wil/resource.h>
+
+#include <functional>
+#include <string>
+#include <vector>
+
+namespace etab {
+
+struct BookmarkBarCallbacks {
+    std::function<void(const std::wstring& path)> onOpenCurrentTab;
+    std::function<void(const std::wstring& path)> onOpenNewTabBackground;
+    std::function<std::pair<std::wstring, std::wstring>()> getCurrentFolderInfo;
+    std::function<void()> onHideBookmarkBar;
+    std::function<void()> onBookmarksChanged;
+};
+
+class BookmarkBar {
+public:
+    BookmarkBar();
+    ~BookmarkBar();
+
+    BookmarkBar(const BookmarkBar&) = delete;
+    BookmarkBar& operator=(const BookmarkBar&) = delete;
+
+    bool Create(HWND parentHwnd,
+                UINT dpi,
+                BookmarkModel* model,
+                IconCache* iconCache,
+                BookmarkMenuController* menuController,
+                int maxButtonWidthDip,
+                bool closeMenuOnMiddleClick,
+                BookmarkBarCallbacks callbacks);
+    void Destroy();
+
+    void SetBounds(int x, int y, int width, int height);
+    void SetVisible(bool visible);
+    void SetDpi(UINT dpi);
+    void SetMaxButtonWidthDip(int dip);
+    void SetCloseMenuOnMiddleClick(bool closeOnMiddle);
+    int PreferredHeight() const noexcept;
+    void Refresh();
+
+    HWND Hwnd() const noexcept { return m_hwnd; }
+
+private:
+    class DropTarget;
+    friend class DropTarget;
+
+    struct ButtonLayout {
+        size_t rootIndex = 0;
+        RECT rect{};
+    };
+
+    enum class HitKind {
+        None,
+        Item,
+        Overflow,
+    };
+
+    struct HitResult {
+        HitKind kind = HitKind::None;
+        size_t rootIndex = 0;
+    };
+
+    int Scale(int dip) const noexcept;
+    void RebuildFont();
+    void RecomputeLayouts();
+    HitResult HitTest(POINT pt) const noexcept;
+    void Paint(HDC hdc);
+    void UpdateTooltip(const HitResult& hit);
+
+    void ShowFolderPopup(size_t rootIndex);
+    void ShowOverflowPopup();
+    void ShowNodeContextMenu(const std::string& nodeId, const std::string& parentFolderId, POINT screenPt);
+    void OnBookmarkMutated();
+
+    // Drag & drop helpers
+    void UpdateDropFeedback(POINT screenPt);
+    void ClearDropFeedback();
+    bool HandleDropFiles(HDROP hDrop, POINT screenPt);
+
+    static void EnsureClassRegistered(HINSTANCE hInst);
+    static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
+    LRESULT HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam);
+
+    HWND m_hwnd = nullptr;
+    HWND m_tooltipHwnd = nullptr;
+    UINT m_dpi = 96;
+    wil::unique_hfont m_font;
+
+    BookmarkModel* m_model = nullptr;
+    IconCache* m_iconCache = nullptr;
+    BookmarkMenuController* m_menuController = nullptr;
+    int m_maxButtonWidthDip = 140;
+    bool m_closeMenuOnMiddleClick = false;
+    BookmarkBarCallbacks m_callbacks;
+
+    std::vector<ButtonLayout> m_layouts;
+    size_t m_visibleCount = 0;
+    RECT m_overflowRect{};
+    bool m_hasOverflow = false;
+
+    HitResult m_hover{};
+    std::wstring m_lastTooltipText;
+    bool m_trackingMouse = false;
+
+    // Drag-drop state
+    DropTarget* m_dropTarget = nullptr;
+    bool m_dragOverActive = false;
+    int m_dropInsertX = -1;
+    int m_dropInsertIndex = -1;
+    std::string m_dropTargetFolderId;
+};
+
+}  // namespace etab
