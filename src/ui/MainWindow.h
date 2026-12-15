@@ -5,6 +5,7 @@
 #include "app/SessionStore.h"
 #include "input/AcceleratorRouter.h"
 #include "input/MouseHookManager.h"
+#include "ipc/IpcServer.h"
 #include "shell/IconCache.h"
 #include "shell/PidlUtils.h"
 #include "shell/TabSession.h"
@@ -34,7 +35,7 @@ public:
     MainWindow(const MainWindow&) = delete;
     MainWindow& operator=(const MainWindow&) = delete;
 
-    bool Create(int nCmdShow = SW_SHOW);
+    bool Create(int nCmdShow = SW_SHOW, bool enableSingleInstancePipe = true);
     void Destroy();
 
     size_t OpenNewTab(PCIDLIST_ABSOLUTE pidl = nullptr, bool activate = true, bool pinned = false);
@@ -58,8 +59,12 @@ public:
 
     size_t TabCount() const noexcept { return m_tabs.size(); }
     std::optional<size_t> ActiveTabIndex() const noexcept { return m_activeIndex; }
+    std::optional<size_t> FindTabIndexById(uint64_t tabId) const noexcept;
     TabSession* ActiveTab() const noexcept;
     TabSession* TabAt(size_t index) const noexcept;
+    void BringToForeground();
+
+    std::wstring ProcessPipeName() const { return m_ipcServer.ProcessPipeName(); }
 
     BookmarkModel& Bookmarks() noexcept { return m_bookmarks; }
     BookmarkMenuController& BookmarkMenu() noexcept { return m_bookmarkMenu; }
@@ -88,8 +93,10 @@ public:
 
     static constexpr UINT WM_APP_GO_UP = WM_APP + 10;
     static constexpr UINT WM_APP_OPEN_BG_FOLDER = WM_APP + 11;
+    static constexpr UINT WM_APP_IPC_DISPATCH = WM_APP + 12;
 
 private:
+    std::string HandleIpcJson(const std::string& requestJson);
     size_t InsertTab(PCIDLIST_ABSOLUTE pidl, bool pinned);
     void LayoutChildren();
     RECT ComputeViewBounds() const;
@@ -121,6 +128,7 @@ private:
     BookmarkModel m_bookmarks;
     BookmarkMenuController m_bookmarkMenu;
     MouseHookManager m_mouseHook;
+    IpcServer m_ipcServer;
 
     TabStrip m_tabStrip;
     NavBar m_navBar;

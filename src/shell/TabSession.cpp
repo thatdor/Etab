@@ -1,11 +1,24 @@
 #include "shell/TabSession.h"
 
 #include <algorithm>
+#include <cwctype>
+#include <filesystem>
 
 namespace etab {
 namespace {
 
 constexpr wchar_t kContainerClassName[] = L"EtabTabContainer";
+
+std::wstring NormalizeFsPath(std::wstring_view path) {
+    std::wstring s(path);
+    for (auto& ch : s) {
+        ch = static_cast<wchar_t>(std::towlower(ch));
+    }
+    while (s.size() > 3 && s.back() == L'\\') {
+        s.pop_back();
+    }
+    return s;
+}
 
 }  // namespace
 
@@ -230,6 +243,60 @@ bool TabSession::NavigateToPath(std::wstring_view path) {
     return NavigateToPidl(pidl.get());
 }
 
+bool TabSession::NavigateAndSelectFile(std::wstring_view filePath) {
+    if (filePath.empty()) {
+        return false;
+    }
+    std::filesystem::path target(filePath);
+    std::filesystem::path parent = target.parent_path();
+    if (parent.empty()) {
+        return NavigateToPath(filePath);
+    }
+
+    if (m_initialized) {
+        const std::wstring curFs = CurrentFileSystemPath();
+        if (!curFs.empty() && NormalizeFsPath(curFs) == NormalizeFsPath(parent.wstring())) {
+            m_pendingSelectFilePath.clear();
+            if (SelectFileInCurrentView(filePath)) {
+                return true;
+            }
+        }
+    }
+
+    m_pendingSelectFilePath = std::wstring(filePath);
+    if (!NavigateToPath(parent.wstring())) {
+        m_pendingSelectFilePath.clear();
+        return false;
+    }
+    return true;
+}
+
+bool TabSession::SelectFileInCurrentView(std::wstring_view filePath) {
+    if (!m_browser || filePath.empty()) {
+        return false;
+    }
+    UniquePidl fullPidl = ParsePathToPidl(filePath);
+    if (!fullPidl) {
+        return false;
+    }
+    PCUITEMID_CHILD childPidl = ILFindLastID(fullPidl.get());
+    if (!childPidl) {
+        return false;
+    }
+
+    wil::com_ptr<IFolderView2> folderView;
+    if (FAILED(m_browser->GetCurrentView(IID_PPV_ARGS(&folderView))) || !folderView) {
+        return false;
+    }
+
+    const HRESULT hr = folderView->SelectAndPositionItems(
+        1,
+        &childPidl,
+        nullptr,
+        SVSI_SELECT | SVSI_DESELECTOTHERS | SVSI_ENSUREVISIBLE | SVSI_FOCUSED);
+    return SUCCEEDED(hr);
+}
+
 bool TabSession::GoBack() {
     if (!m_browser) {
         return false;
@@ -297,6 +364,11 @@ void TabSession::OnNavigationComplete(PCIDLIST_ABSOLUTE pidl) {
         RefreshMetadataFromPidl(m_currentPidl.get());
     }
     ++m_navCompleteCount;
+    if (!m_pendingSelectFilePath.empty()) {
+        std::wstring pending = std::move(m_pendingSelectFilePath);
+        m_pendingSelectFilePath.clear();
+        SelectFileInCurrentView(pending);
+    }
     if (m_onStateChanged) {
         m_onStateChanged(*this);
     }

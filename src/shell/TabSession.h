@@ -37,6 +37,8 @@ public:
 
     bool NavigateToPidl(PCIDLIST_ABSOLUTE pidl);
     bool NavigateToPath(std::wstring_view path);
+    bool NavigateAndSelectFile(std::wstring_view filePath);
+    bool SelectFileInCurrentView(std::wstring_view filePath);
     bool GoBack();
     bool GoForward();
     bool GoUp();
@@ -93,6 +95,7 @@ private:
     bool m_initialized = false;
     bool m_visible = false;
     uint32_t m_navCompleteCount = 0;
+    std::wstring m_pendingSelectFilePath;
 };
 
 }  // namespace etab

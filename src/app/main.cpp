@@ -1,14 +1,18 @@
 #include "app/AppConfig.h"
+#include "app/SingleInstance.h"
 #include "input/AcceleratorRouter.h"
+#include "ipc/IpcServer.h"
 #include "shell/PidlUtils.h"
 #include "ui/MainWindow.h"
 
 #include <windows.h>
 #include <commctrl.h>
+#include <nlohmann/json.hpp>
 #include <ole2.h>
 #include <shellapi.h>
 
 #include <filesystem>
+#include <string>
 
 namespace {
 
@@ -31,9 +35,48 @@ std::filesystem::path GetExeDir() {
     return std::filesystem::path(buf).parent_path();
 }
 
+std::string WideToUtf8(const std::wstring& wide) {
+    if (wide.empty()) {
+        return {};
+    }
+    int len = WideCharToMultiByte(
+        CP_UTF8, 0, wide.data(), static_cast<int>(wide.size()), nullptr, 0, nullptr, nullptr);
+    if (len <= 0) {
+        return {};
+    }
+    std::string utf8(static_cast<size_t>(len), '\0');
+    WideCharToMultiByte(
+        CP_UTF8, 0, wide.data(), static_cast<int>(wide.size()), utf8.data(), len, nullptr, nullptr);
+    return utf8;
+}
+
 }  // namespace
 
-int WINAPI wWinMain(HINSTANCE /*hInstance*/, HINSTANCE /*hPrevInstance*/, PWSTR /*pCmdLine*/, int nCmdShow) {
+int WINAPI wWinMain(HINSTANCE /*hInstance*/, HINSTANCE /*hPrevInstance*/, PWSTR pCmdLine, int nCmdShow) {
+    const etab::LaunchArguments args = etab::ParseLaunchArguments(pCmdLine);
+
+    etab::SingleInstanceGuard singleInstance;
+    if (!args.newInstance) {
+        singleInstance.Acquire();
+        if (!singleInstance.IsPrimary()) {
+            nlohmann::json req;
+            if (!args.path.empty()) {
+                req = {
+                    {"cmd", args.selectMode ? "open_and_select" : "open_folder"},
+                    {"path", WideToUtf8(args.path)},
+                    {"new_tab", true},
+                    {"activate", true},
+                };
+            } else {
+                req = {{"cmd", "activate_window"}};
+            }
+            std::string resp;
+            if (etab::IpcServer::SendSingleInstanceCommand(req.dump(), &resp, 2000)) {
+                return 0;
+            }
+        }
+    }
+
     OleScope ole;
     if (FAILED(ole.hr)) {
         return 1;
@@ -51,18 +94,8 @@ int WINAPI wWinMain(HINSTANCE /*hInstance*/, HINSTANCE /*hPrevInstance*/, PWSTR 
     int exitCode = 0;
     {
         etab::MainWindow mainWindow(config, dataDir);
-        if (!mainWindow.Create(nCmdShow)) {
+        if (!mainWindow.Create(nCmdShow, !args.newInstance)) {
             return 1;
-        }
-
-        int argc = 0;
-        LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
-        etab::UniquePidl cliPidl;
-        if (argv) {
-            if (argc > 1 && argv[1] && argv[1][0] != L'\0') {
-                cliPidl = etab::ParsePathToPidl(argv[1]);
-            }
-            LocalFree(argv);
         }
 
         bool restored = false;
@@ -70,8 +103,17 @@ int WINAPI wWinMain(HINSTANCE /*hInstance*/, HINSTANCE /*hPrevInstance*/, PWSTR 
             restored = mainWindow.RestoreSession();
         }
 
-        if (cliPidl) {
-            mainWindow.OpenNewTab(cliPidl.get(), true);
+        if (!args.path.empty()) {
+            if (args.selectMode) {
+                std::filesystem::path p(args.path);
+                etab::UniquePidl parentPidl = etab::ParsePathToPidl(p.parent_path().wstring());
+                const size_t idx = mainWindow.OpenNewTab(parentPidl.get(), true);
+                if (auto* t = mainWindow.TabAt(idx)) {
+                    t->NavigateAndSelectFile(args.path);
+                }
+            } else {
+                mainWindow.OpenNewTabPath(args.path, true);
+            }
         } else if (!restored) {
             mainWindow.OpenNewTab(nullptr, true);
         }

@@ -28,6 +28,7 @@ add_library(etab_core STATIC
   src/app/AppConfig.cpp
   src/app/SessionStore.cpp
   src/app/BookmarkModel.cpp
+  src/app/SingleInstance.cpp
   src/shell/PidlUtils.cpp
   src/shell/IconCache.cpp
   src/shell/ExplorerSite.cpp
@@ -40,6 +41,7 @@ add_library(etab_core STATIC
   src/ui/MainWindow.cpp
   src/input/AcceleratorRouter.cpp
   src/input/MouseHookManager.cpp
+  src/ipc/IpcServer.cpp
 )
 
 target_include_directories(etab_core PUBLIC

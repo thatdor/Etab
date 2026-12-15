@@ -1,6 +1,7 @@
 #include "ui/MainWindow.h"
 
 #include <dwmapi.h>
+#include <nlohmann/json.hpp>
 #include <shellapi.h>
 #include <windowsx.h>
 
@@ -31,6 +32,36 @@ bool IsShiftDown() {
 
 bool IsAltDown() {
     return (GetKeyState(VK_MENU) & 0x8000) != 0;
+}
+
+std::string WideToUtf8Str(const std::wstring& wide) {
+    if (wide.empty()) {
+        return {};
+    }
+    int len = WideCharToMultiByte(
+        CP_UTF8, 0, wide.data(), static_cast<int>(wide.size()), nullptr, 0, nullptr, nullptr);
+    if (len <= 0) {
+        return {};
+    }
+    std::string utf8(static_cast<size_t>(len), '\0');
+    WideCharToMultiByte(
+        CP_UTF8, 0, wide.data(), static_cast<int>(wide.size()), utf8.data(), len, nullptr, nullptr);
+    return utf8;
+}
+
+std::wstring Utf8ToWideStr(const std::string& utf8) {
+    if (utf8.empty()) {
+        return {};
+    }
+    int len = MultiByteToWideChar(
+        CP_UTF8, 0, utf8.data(), static_cast<int>(utf8.size()), nullptr, 0);
+    if (len <= 0) {
+        return {};
+    }
+    std::wstring wide(static_cast<size_t>(len), L'\0');
+    MultiByteToWideChar(
+        CP_UTF8, 0, utf8.data(), static_cast<int>(utf8.size()), wide.data(), len);
+    return wide;
 }
 
 std::wstring ToLowerTrimmed(std::wstring_view sv) {
@@ -100,7 +131,7 @@ LRESULT CALLBACK MainWindow::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
     return res;
 }
 
-bool MainWindow::Create(int nCmdShow) {
+bool MainWindow::Create(int nCmdShow, bool enableSingleInstancePipe) {
     if (m_hwnd) {
         return true;
     }
@@ -222,6 +253,11 @@ bool MainWindow::Create(int nCmdShow) {
     m_bookmarkBar.SetVisible(m_config.show_bookmark_bar);
 
     m_mouseHook.Install(this);
+    m_ipcServer.Start(
+        m_hwnd,
+        WM_APP_IPC_DISPATCH,
+        enableSingleInstancePipe,
+        [this](const std::string& reqJson) { return HandleIpcJson(reqJson); });
 
     SetWindowPos(
         m_hwnd,
@@ -247,6 +283,7 @@ void MainWindow::Destroy() {
     }
 
     m_bookmarkMenu.DismissAll();
+    m_ipcServer.Stop();
     m_mouseHook.Uninstall();
     m_bookmarkBar.Destroy();
 
@@ -874,6 +911,190 @@ TabSession* MainWindow::TabAt(size_t index) const noexcept {
     return m_tabs[index].get();
 }
 
+std::optional<size_t> MainWindow::FindTabIndexById(uint64_t tabId) const noexcept {
+    if (tabId == 0) {
+        return std::nullopt;
+    }
+    for (size_t i = 0; i < m_tabs.size(); ++i) {
+        if (m_tabs[i] && m_tabs[i]->Id() == tabId) {
+            return i;
+        }
+    }
+    return std::nullopt;
+}
+
+void MainWindow::BringToForeground() {
+    if (!m_hwnd || !IsWindow(m_hwnd)) {
+        return;
+    }
+    if (IsIconic(m_hwnd)) {
+        ShowWindow(m_hwnd, SW_RESTORE);
+    } else if (!IsWindowVisible(m_hwnd)) {
+        ShowWindow(m_hwnd, SW_SHOW);
+    }
+    SetForegroundWindow(m_hwnd);
+}
+
+std::string MainWindow::HandleIpcJson(const std::string& requestJson) {
+    try {
+        const auto j = nlohmann::json::parse(requestJson);
+        if (!j.is_object() || !j.contains("cmd") || !j["cmd"].is_string()) {
+            return R"({"ok":false,"error":"invalid_request"})";
+        }
+        const std::string cmd = j["cmd"].get<std::string>();
+
+        if (cmd == "ping") {
+            return nlohmann::json({
+                {"ok", true},
+                {"pid", GetCurrentProcessId()},
+                {"hwnd", reinterpret_cast<uint64_t>(m_hwnd)},
+            }).dump();
+        }
+
+        if (cmd == "activate_window") {
+            BringToForeground();
+            return R"({"ok":true})";
+        }
+
+        if (cmd == "get_active_tab") {
+            TabSession* active = ActiveTab();
+            if (!active) {
+                return R"({"ok":false,"error":"no_active_tab"})";
+            }
+            return nlohmann::json({
+                {"ok", true},
+                {"id", active->Id()},
+                {"path", WideToUtf8Str(active->AddressPath())},
+                {"title", WideToUtf8Str(active->Title())},
+                {"pinned", active->IsPinned()},
+            }).dump();
+        }
+
+        if (cmd == "get_all_tabs") {
+            nlohmann::json arr = nlohmann::json::array();
+            for (const auto& t : m_tabs) {
+                if (!t) continue;
+                arr.push_back({
+                    {"id", t->Id()},
+                    {"path", WideToUtf8Str(t->AddressPath())},
+                    {"title", WideToUtf8Str(t->Title())},
+                    {"pinned", t->IsPinned()},
+                });
+            }
+            return nlohmann::json({
+                {"ok", true},
+                {"active_index", m_activeIndex.has_value() ? static_cast<int>(*m_activeIndex) : -1},
+                {"tabs", std::move(arr)},
+            }).dump();
+        }
+
+        if (cmd == "open_folder") {
+            const std::wstring path = (j.contains("path") && j["path"].is_string())
+                                          ? Utf8ToWideStr(j["path"].get<std::string>())
+                                          : std::wstring{};
+            const bool newTab = j.value("new_tab", false);
+            const uint64_t tabId = j.value("tab_id", static_cast<uint64_t>(0));
+            const bool activate = j.value("activate", true);
+
+            if (path.empty()) {
+                return R"({"ok":false,"error":"empty_path"})";
+            }
+            UniquePidl pidl = ParsePathToPidl(path);
+            if (!pidl) {
+                return R"({"ok":false,"error":"invalid_path"})";
+            }
+
+            if (tabId != 0) {
+                auto idx = FindTabIndexById(tabId);
+                if (!idx.has_value()) {
+                    return R"({"ok":false,"error":"tab_not_found"})";
+                }
+                if (activate) {
+                    SwitchToTab(*idx);
+                }
+                const bool navOk = m_tabs[*idx]->NavigateToPidl(pidl.get());
+                if (activate) {
+                    BringToForeground();
+                }
+                return nlohmann::json({{"ok", navOk}}).dump();
+            }
+
+            if (newTab || m_tabs.empty()) {
+                OpenNewTab(pidl.get(), activate);
+                if (activate) {
+                    BringToForeground();
+                }
+                return R"({"ok":true})";
+            }
+
+            if (auto* active = ActiveTab()) {
+                const bool navOk = active->NavigateToPidl(pidl.get());
+                if (activate) {
+                    BringToForeground();
+                }
+                return nlohmann::json({{"ok", navOk}}).dump();
+            }
+            return R"({"ok":false,"error":"no_active_tab"})";
+        }
+
+        if (cmd == "open_and_select") {
+            const std::wstring path = (j.contains("path") && j["path"].is_string())
+                                          ? Utf8ToWideStr(j["path"].get<std::string>())
+                                          : std::wstring{};
+            const bool newTab = j.value("new_tab", false);
+            const uint64_t tabId = j.value("tab_id", static_cast<uint64_t>(0));
+            const bool activate = j.value("activate", true);
+
+            if (path.empty()) {
+                return R"({"ok":false,"error":"empty_path"})";
+            }
+
+            if (tabId != 0) {
+                auto idx = FindTabIndexById(tabId);
+                if (!idx.has_value()) {
+                    return R"({"ok":false,"error":"tab_not_found"})";
+                }
+                if (activate) {
+                    SwitchToTab(*idx);
+                }
+                const bool ok = m_tabs[*idx]->NavigateAndSelectFile(path);
+                if (activate) {
+                    BringToForeground();
+                }
+                return nlohmann::json({{"ok", ok}}).dump();
+            }
+
+            if (newTab || m_tabs.empty()) {
+                std::filesystem::path p(path);
+                std::wstring parent = p.parent_path().wstring();
+                UniquePidl parentPidl = parent.empty() ? nullptr : ParsePathToPidl(parent);
+                const size_t idx = OpenNewTab(parentPidl.get(), activate);
+                bool ok = false;
+                if (idx < m_tabs.size() && m_tabs[idx]) {
+                    ok = m_tabs[idx]->NavigateAndSelectFile(path);
+                }
+                if (activate) {
+                    BringToForeground();
+                }
+                return nlohmann::json({{"ok", ok}}).dump();
+            }
+
+            if (auto* active = ActiveTab()) {
+                const bool ok = active->NavigateAndSelectFile(path);
+                if (activate) {
+                    BringToForeground();
+                }
+                return nlohmann::json({{"ok", ok}}).dump();
+            }
+            return R"({"ok":false,"error":"no_active_tab"})";
+        }
+
+        return R"({"ok":false,"error":"unknown_cmd"})";
+    } catch (...) {
+        return R"({"ok":false,"error":"parse_error"})";
+    }
+}
+
 void MainWindow::OnTabStateChanged(uint64_t tabId) {
     if (auto* active = ActiveTab(); active && active->Id() == tabId) {
         SyncUiWithActiveTab();
@@ -1172,6 +1393,10 @@ LRESULT MainWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
         }
         return 0;
 
+    case WM_APP_IPC_DISPATCH:
+        m_ipcServer.ProcessPendingRequests();
+        return 0;
+
     case WM_CLOSE:
         KillTimer(m_hwnd, kSessionSaveTimerId);
         SaveSessionNow();
@@ -1181,6 +1406,7 @@ LRESULT MainWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
     case WM_DESTROY:
         KillTimer(m_hwnd, kSessionSaveTimerId);
         m_bookmarkMenu.DismissAll();
+        m_ipcServer.Stop();
         m_mouseHook.Uninstall();
         m_bookmarkBar.Destroy();
         for (auto& tab : m_tabs) {
