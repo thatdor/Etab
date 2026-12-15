@@ -36,6 +36,7 @@ add_library(etab_core STATIC
   src/ui/TabStrip.cpp
   src/ui/NavBar.cpp
   src/ui/InputDialog.cpp
+  src/ui/SettingsDialog.cpp
   src/ui/BookmarkPopupMenu.cpp
   src/ui/BookmarkBar.cpp
   src/ui/MainWindow.cpp

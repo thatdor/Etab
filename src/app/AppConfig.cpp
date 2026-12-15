@@ -91,7 +91,11 @@ AppConfig LoadAppConfig(const std::filesystem::path& path) {
             cfg.show_bookmark_bar = it->get<bool>();
         }
         if (auto it = j.find("bookmark_max_width_dip"); it != j.end() && it->is_number_integer()) {
-            cfg.bookmark_max_width_dip = std::clamp(it->get<int>(), 60, 320);
+            cfg.bookmark_max_width_dip = std::clamp(it->get<int>(), 40, 400);
+        }
+        if (auto it = j.find("bookmark_clip_mode"); it != j.end() && it->is_string()) {
+            const std::string mode = it->get<std::string>();
+            cfg.bookmark_clip_mode = (mode == "right") ? BookmarkClipMode::Right : BookmarkClipMode::Left;
         }
         if (auto it = j.find("double_click_blank_go_up"); it != j.end() && it->is_boolean()) {
             cfg.double_click_blank_go_up = it->get<bool>();
@@ -125,6 +129,7 @@ bool SaveAppConfigAtomic(const std::filesystem::path& path, const AppConfig& cfg
         {"window_height", cfg.window_height},
         {"show_bookmark_bar", cfg.show_bookmark_bar},
         {"bookmark_max_width_dip", cfg.bookmark_max_width_dip},
+        {"bookmark_clip_mode", cfg.bookmark_clip_mode == BookmarkClipMode::Right ? "right" : "left"},
         {"double_click_blank_go_up", cfg.double_click_blank_go_up},
         {"double_click_tabbar_new_tab", cfg.double_click_tabbar_new_tab},
         {"restore_last_session", cfg.restore_last_session},

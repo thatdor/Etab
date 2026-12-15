@@ -22,6 +22,8 @@ public:
     virtual BookmarkMenuController* GetBookmarkMenuController() = 0;
     virtual bool IsBlankDoubleClickGoUpEnabled() const = 0;
     virtual void RequestGoUpFromHook() = 0;
+    virtual void RequestGoBackFromHook() = 0;
+    virtual void RequestGoForwardFromHook() = 0;
     virtual void RequestOpenBackgroundFolderFromHook(const std::wstring& path) = 0;
 };
 
@@ -43,6 +45,7 @@ public:
 private:
     bool EnsureUiaInitialized();
     bool IsFileListWindow(HWND hwnd) const;
+    bool IsMainWindowDescendant(HWND hwnd) const;
     LRESULT OnMouseEvent(int nCode, WPARAM wParam, LPARAM lParam);
     static LRESULT CALLBACK MouseProc(int nCode, WPARAM wParam, LPARAM lParam);
 
@@ -50,6 +53,10 @@ private:
     IMouseHookHost* m_host = nullptr;
     HHOOK m_hook = nullptr;
     wil::com_ptr<IUIAutomation> m_uia;
+
+    ULONGLONG m_lastClickTime = 0;
+    POINT m_lastClickPt{};
+    HWND m_lastClickHwnd = nullptr;
 };
 
 }  // namespace etab

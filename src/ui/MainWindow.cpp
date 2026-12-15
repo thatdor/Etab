@@ -1,6 +1,7 @@
 #include "ui/MainWindow.h"
 
 #include "integration/ExplorerIntegration.h"
+#include "ui/SettingsDialog.h"
 
 #include <dwmapi.h>
 #include <nlohmann/json.hpp>
@@ -178,6 +179,19 @@ bool MainWindow::Create(int nCmdShow, bool enableSingleInstancePipe) {
             .onCloseTab = [this](size_t idx) { CloseTab(idx); },
             .onNewTab = [this]() { OpenNewTab(nullptr, true); },
             .onReorderTab = [this](size_t from, size_t to) { ReorderTab(from, to); },
+            .onTabDragMove = [this](size_t /*tabIndex*/, POINT screenPt) {
+                m_bookmarkBar.UpdateExternalDropFeedback(screenPt);
+            },
+            .onTabDragEnd = [this](size_t tabIndex, POINT screenPt) {
+                if (const auto* t = TabAt(tabIndex)) {
+                    m_bookmarkBar.CommitExternalBookmarkDrop(t->Title(), t->AddressPath(), screenPt);
+                } else {
+                    m_bookmarkBar.ClearExternalDropFeedback();
+                }
+            },
+            .onTabDragCancel = [this]() {
+                m_bookmarkBar.ClearExternalDropFeedback();
+            },
             .onTabContextMenu = [this](size_t idx, POINT pt) { ShowTabContextMenu(idx, pt); },
             .onMinimize = [this]() { ShowWindow(m_hwnd, SW_MINIMIZE); },
             .onMaximizeRestore = [this]() {
@@ -229,6 +243,7 @@ bool MainWindow::Create(int nCmdShow, bool enableSingleInstancePipe) {
         &m_iconCache,
         &m_bookmarkMenu,
         m_config.bookmark_max_width_dip,
+        m_config.bookmark_clip_mode,
         m_config.close_menu_on_middle_click,
         BookmarkBarCallbacks{
             .onOpenCurrentTab = [this](const std::wstring& path) {
@@ -306,6 +321,7 @@ void MainWindow::Destroy() {
         DestroyWindow(m_hwnd);
     }
     m_hwnd = nullptr;
+    JoinSessionSaveThread();
     m_iconCache.Shutdown();
 }
 
@@ -791,6 +807,7 @@ void MainWindow::ShowTabContextMenu(size_t index, POINT screenPt) {
 
 void MainWindow::ShowSettingsMenu(POINT screenPt) {
     enum SettingsCmd : UINT {
+        kCfgOpenSettingsPage = 100,
         kCfgBookmarkBar = 101,
         kCfgStatusBar = 102,
         kCfgDblClickGoUp = 103,
@@ -810,6 +827,8 @@ void MainWindow::ShowSettingsMenu(POINT screenPt) {
         return MF_STRING | (checked ? MF_CHECKED : MF_UNCHECKED);
     };
 
+    AppendMenuW(menu, MF_STRING, kCfgOpenSettingsPage, L"设置...");
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, flags(m_config.show_bookmark_bar), kCfgBookmarkBar, L"显示书签栏 (Ctrl+Shift+B)");
     AppendMenuW(menu, flags(m_config.show_status_bar), kCfgStatusBar, L"显示底部状态栏 (新标签生效)");
     AppendMenuW(menu, flags(m_config.double_click_blank_go_up), kCfgDblClickGoUp, L"双击空白返回上一级");
@@ -841,6 +860,9 @@ void MainWindow::ShowSettingsMenu(POINT screenPt) {
 
     bool saveConfig = false;
     switch (cmd) {
+    case kCfgOpenSettingsPage:
+        OpenSettingsPage();
+        break;
     case kCfgBookmarkBar:
         ToggleBookmarkBar();
         break;
@@ -894,6 +916,68 @@ void MainWindow::ShowSettingsMenu(POINT screenPt) {
     }
 }
 
+void MainWindow::OpenSettingsPage() {
+    auto res = ShowSettingsDialog(m_hwnd, m_config, IsDefaultFolderTakeoverEnabled());
+    if (!res) {
+        return;
+    }
+
+    const bool winEChanged = (res->config.intercept_win_e != m_config.intercept_win_e);
+    m_config = std::move(res->config);
+
+    m_bookmarkBar.SetMaxButtonWidthDip(m_config.bookmark_max_width_dip);
+    m_bookmarkBar.SetClipMode(m_config.bookmark_clip_mode);
+    m_bookmarkBar.SetCloseMenuOnMiddleClick(m_config.close_menu_on_middle_click);
+    LayoutChildren();
+    m_bookmarkBar.Refresh();
+
+    if (winEChanged) {
+        if (m_config.intercept_win_e) {
+            m_winEHook.Install(m_hwnd, WM_APP_WIN_E);
+        } else {
+            m_winEHook.Uninstall();
+        }
+    }
+
+    const bool curTakeover = IsDefaultFolderTakeoverEnabled();
+    if (res->folderTakeoverEnabled != curTakeover) {
+        if (res->folderTakeoverEnabled) {
+            wchar_t exeBuf[MAX_PATH]{};
+            DWORD len = GetModuleFileNameW(nullptr, exeBuf, MAX_PATH);
+            if (len > 0 && len < MAX_PATH) {
+                EnableDefaultFolderTakeover(exeBuf);
+            }
+        } else {
+            DisableDefaultFolderTakeover();
+        }
+    }
+
+    if (!m_configPath.empty()) {
+        SaveAppConfigAtomic(m_configPath, m_config);
+    }
+}
+
+void MainWindow::JoinSessionSaveThread() {
+    if (m_sessionSaveThread.joinable()) {
+        m_sessionSaveThread.join();
+    }
+}
+
+void MainWindow::SaveSessionAsync() {
+    if (m_sessionPath.empty()) {
+        return;
+    }
+    SessionState snapshot = BuildSessionState();
+    std::filesystem::path path = m_sessionPath;
+    m_sessionDirty = false;
+
+    JoinSessionSaveThread();
+    m_sessionSaveThread = std::thread([this, path = std::move(path), snapshot = std::move(snapshot)]() {
+        std::lock_guard<std::mutex> lock(m_sessionSaveMutex);
+        SaveSessionAtomic(path, snapshot);
+    });
+}
+
 void MainWindow::ScheduleSessionSave() {
     m_sessionDirty = true;
     if (m_hwnd && IsWindow(m_hwnd) && !m_sessionPath.empty()) {
@@ -940,6 +1024,8 @@ void MainWindow::SaveSessionNow() {
     if (m_sessionPath.empty()) {
         return;
     }
+    JoinSessionSaveThread();
+    std::lock_guard<std::mutex> lock(m_sessionSaveMutex);
     SaveSessionAtomic(m_sessionPath, BuildSessionState());
     m_sessionDirty = false;
 }
@@ -1219,7 +1305,7 @@ void MainWindow::OnTabStateChanged(uint64_t tabId) {
 void MainWindow::SyncUiWithActiveTab() {
     RefreshTabStrip();
     if (auto* active = ActiveTab()) {
-        m_navBar.SetPath(active->AddressPath());
+        m_navBar.SetPath(active->AddressPath(), active->Title());
         m_navBar.SetBookmarked(m_bookmarks.ContainsPath(active->AddressPath()));
         if (m_hwnd) {
             const std::wstring title = active->Title().empty()
@@ -1262,6 +1348,18 @@ std::wstring MainWindow::GetActiveFolderFileSystemPath() const {
 void MainWindow::RequestGoUpFromHook() {
     if (m_hwnd && IsWindow(m_hwnd)) {
         PostMessageW(m_hwnd, WM_APP_GO_UP, 0, 0);
+    }
+}
+
+void MainWindow::RequestGoBackFromHook() {
+    if (m_hwnd && IsWindow(m_hwnd)) {
+        PostMessageW(m_hwnd, WM_APP_GO_BACK, 0, 0);
+    }
+}
+
+void MainWindow::RequestGoForwardFromHook() {
+    if (m_hwnd && IsWindow(m_hwnd)) {
+        PostMessageW(m_hwnd, WM_APP_GO_FORWARD, 0, 0);
     }
 }
 
@@ -1486,7 +1584,7 @@ LRESULT MainWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
     case WM_TIMER:
         if (wParam == kSessionSaveTimerId) {
             KillTimer(m_hwnd, kSessionSaveTimerId);
-            SaveSessionNow();
+            SaveSessionAsync();
             return 0;
         }
         return DefWindowProcW(m_hwnd, msg, wParam, lParam);
@@ -1496,6 +1594,35 @@ LRESULT MainWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             active->GoUp();
         }
         return 0;
+
+    case WM_APP_GO_BACK:
+        if (auto* active = ActiveTab()) {
+            active->GoBack();
+        }
+        return 0;
+
+    case WM_APP_GO_FORWARD:
+        if (auto* active = ActiveTab()) {
+            active->GoForward();
+        }
+        return 0;
+
+    case WM_APPCOMMAND: {
+        const UINT appCmd = GET_APPCOMMAND_LPARAM(lParam);
+        if (appCmd == APPCOMMAND_BROWSER_BACKWARD) {
+            if (auto* active = ActiveTab()) active->GoBack();
+            return TRUE;
+        }
+        if (appCmd == APPCOMMAND_BROWSER_FORWARD) {
+            if (auto* active = ActiveTab()) active->GoForward();
+            return TRUE;
+        }
+        if (appCmd == APPCOMMAND_BROWSER_REFRESH) {
+            if (auto* active = ActiveTab()) active->Refresh();
+            return TRUE;
+        }
+        return DefWindowProcW(m_hwnd, msg, wParam, lParam);
+    }
 
     case WM_APP_OPEN_BG_FOLDER:
         while (!m_pendingBgFolders.empty()) {
@@ -1534,6 +1661,7 @@ LRESULT MainWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
         }
         m_tabs.clear();
         m_activeIndex.reset();
+        JoinSessionSaveThread();
         m_iconCache.Shutdown();
         PostQuitMessage(0);
         return 0;

@@ -5,6 +5,11 @@
 
 namespace etab {
 
+enum class BookmarkClipMode {
+    Left,
+    Right,
+};
+
 struct AppConfig {
     std::wstring default_path;
     bool show_status_bar = true;
@@ -16,6 +21,7 @@ struct AppConfig {
     // M2 extensions
     bool show_bookmark_bar = true;
     int bookmark_max_width_dip = 140;
+    BookmarkClipMode bookmark_clip_mode = BookmarkClipMode::Left;
     bool double_click_blank_go_up = true;
     bool double_click_tabbar_new_tab = true;
     bool restore_last_session = true;

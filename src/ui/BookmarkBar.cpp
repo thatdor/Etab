@@ -188,13 +188,15 @@ bool BookmarkBar::Create(HWND parentHwnd,
                          IconCache* iconCache,
                          BookmarkMenuController* menuController,
                          int maxButtonWidthDip,
+                         BookmarkClipMode clipMode,
                          bool closeMenuOnMiddleClick,
                          BookmarkBarCallbacks callbacks) {
     m_dpi = dpi ? dpi : 96;
     m_model = model;
     m_iconCache = iconCache;
     m_menuController = menuController;
-    m_maxButtonWidthDip = std::clamp(maxButtonWidthDip, 60, 320);
+    m_maxButtonWidthDip = std::clamp(maxButtonWidthDip, 40, 400);
+    m_clipMode = clipMode;
     m_closeMenuOnMiddleClick = closeMenuOnMiddleClick;
     m_callbacks = std::move(callbacks);
 
@@ -303,10 +305,19 @@ void BookmarkBar::SetDpi(UINT dpi) {
 }
 
 void BookmarkBar::SetMaxButtonWidthDip(int dip) {
-    m_maxButtonWidthDip = std::clamp(dip, 60, 320);
+    m_maxButtonWidthDip = std::clamp(dip, 40, 400);
     RecomputeLayouts();
     if (m_hwnd) {
         InvalidateRect(m_hwnd, nullptr, FALSE);
+    }
+}
+
+void BookmarkBar::SetClipMode(BookmarkClipMode mode) {
+    if (m_clipMode != mode) {
+        m_clipMode = mode;
+        if (m_hwnd && IsWindow(m_hwnd)) {
+            InvalidateRect(m_hwnd, nullptr, FALSE);
+        }
     }
 }
 
@@ -359,7 +370,8 @@ void BookmarkBar::RecomputeLayouts() {
             textW = tr.right - tr.left;
         }
         const int extraArrow = (node.type == BookmarkNodeType::Folder) ? Scale(12) : 0;
-        const int btnW = std::clamp(Scale(28) + textW + extraArrow, Scale(44), maxBtnW);
+        const int minBtnW = std::min(Scale(44), maxBtnW);
+        const int btnW = std::clamp(Scale(28) + textW + extraArrow, minBtnW, maxBtnW);
         const bool isLast = (i + 1 == roots.size());
         const int limit = isLast ? rightLimitNoOverflow : rightLimitWithOverflow;
 
@@ -477,12 +489,33 @@ void BookmarkBar::Paint(HDC hdc) {
             RECT tr{textLeft, lay.rect.top, lay.rect.right - rightPad, lay.rect.bottom};
             SetTextColor(memDc, RGB(60, 64, 67));
             const std::wstring& label = node.title.empty() ? node.path : node.title;
-            DrawTextW(
-                memDc,
-                label.c_str(),
-                static_cast<int>(label.size()),
-                &tr,
-                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+            if (tr.right > tr.left && !label.empty()) {
+                RECT calcRc{};
+                DrawTextW(
+                    memDc,
+                    label.c_str(),
+                    static_cast<int>(label.size()),
+                    &calcRc,
+                    DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
+                const int textW = calcRc.right - calcRc.left;
+                const int availTextW = tr.right - tr.left;
+
+                const int savedDc = SaveDC(memDc);
+                IntersectClipRect(memDc, tr.left, tr.top, tr.right, tr.bottom);
+                RECT drawRc = tr;
+                if (textW > availTextW && m_clipMode == BookmarkClipMode::Right) {
+                    drawRc.left = tr.right - textW;
+                } else {
+                    drawRc.right = std::max(tr.right, tr.left + textW);
+                }
+                DrawTextW(
+                    memDc,
+                    label.c_str(),
+                    static_cast<int>(label.size()),
+                    &drawRc,
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+                RestoreDC(memDc, savedDc);
+            }
 
             if (node.type == BookmarkNodeType::Folder) {
                 RECT ar{lay.rect.right - Scale(13), lay.rect.top, lay.rect.right - Scale(3), lay.rect.bottom};
@@ -834,6 +867,43 @@ bool BookmarkBar::HandleDropFiles(HDROP hDrop, POINT screenPt) {
         OnBookmarkMutated();
     }
     return addedAny;
+}
+
+void BookmarkBar::UpdateExternalDropFeedback(POINT screenPt) {
+    if (!m_hwnd || !IsWindow(m_hwnd) || !IsWindowVisible(m_hwnd)) {
+        ClearDropFeedback();
+        return;
+    }
+    RECT barRc{};
+    GetWindowRect(m_hwnd, &barRc);
+    if (!PtInRect(&barRc, screenPt)) {
+        ClearDropFeedback();
+        return;
+    }
+    UpdateDropFeedback(screenPt);
+}
+
+bool BookmarkBar::CommitExternalBookmarkDrop(const std::wstring& title, const std::wstring& path, POINT screenPt) {
+    if (!m_hwnd || !IsWindow(m_hwnd) || !IsWindowVisible(m_hwnd) || !m_model || path.empty()) {
+        ClearDropFeedback();
+        return false;
+    }
+    RECT barRc{};
+    GetWindowRect(m_hwnd, &barRc);
+    if (!PtInRect(&barRc, screenPt)) {
+        ClearDropFeedback();
+        return false;
+    }
+    UpdateDropFeedback(screenPt);
+    const std::wstring finalTitle = title.empty() ? path : title;
+    m_model->AddBookmark(m_dropTargetFolderId, m_dropInsertIndex, finalTitle, path);
+    ClearDropFeedback();
+    OnBookmarkMutated();
+    return true;
+}
+
+void BookmarkBar::ClearExternalDropFeedback() {
+    ClearDropFeedback();
 }
 
 LRESULT BookmarkBar::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {

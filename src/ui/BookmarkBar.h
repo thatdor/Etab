@@ -1,5 +1,8 @@
 #pragma once
 
+#pragma once
+
+#include "app/AppConfig.h"
 #include "app/BookmarkModel.h"
 #include "shell/IconCache.h"
 #include "ui/BookmarkPopupMenu.h"
@@ -38,6 +41,7 @@ public:
                 IconCache* iconCache,
                 BookmarkMenuController* menuController,
                 int maxButtonWidthDip,
+                BookmarkClipMode clipMode,
                 bool closeMenuOnMiddleClick,
                 BookmarkBarCallbacks callbacks);
     void Destroy();
@@ -46,9 +50,14 @@ public:
     void SetVisible(bool visible);
     void SetDpi(UINT dpi);
     void SetMaxButtonWidthDip(int dip);
+    void SetClipMode(BookmarkClipMode mode);
     void SetCloseMenuOnMiddleClick(bool closeOnMiddle);
     int PreferredHeight() const noexcept;
     void Refresh();
+
+    void UpdateExternalDropFeedback(POINT screenPt);
+    bool CommitExternalBookmarkDrop(const std::wstring& title, const std::wstring& path, POINT screenPt);
+    void ClearExternalDropFeedback();
 
     HWND Hwnd() const noexcept { return m_hwnd; }
 
@@ -102,6 +111,7 @@ private:
     IconCache* m_iconCache = nullptr;
     BookmarkMenuController* m_menuController = nullptr;
     int m_maxButtonWidthDip = 140;
+    BookmarkClipMode m_clipMode = BookmarkClipMode::Left;
     bool m_closeMenuOnMiddleClick = false;
     BookmarkBarCallbacks m_callbacks;
 

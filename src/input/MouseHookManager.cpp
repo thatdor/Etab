@@ -4,6 +4,8 @@
 
 #include <wil/resource.h>
 
+#include <algorithm>
+#include <cmath>
 #include <filesystem>
 #include <iterator>
 
@@ -32,6 +34,8 @@ MouseHookManager::~MouseHookManager() {
 bool MouseHookManager::Install(IMouseHookHost* host) {
     Uninstall();
     m_host = host;
+    m_lastClickTime = 0;
+    m_lastClickHwnd = nullptr;
     s_instance = this;
     m_hook = SetWindowsHookExW(WH_MOUSE, &MouseHookManager::MouseProc, nullptr, GetCurrentThreadId());
     return m_hook != nullptr;
@@ -44,6 +48,8 @@ void MouseHookManager::Uninstall() {
     }
     m_uia.reset();
     m_host = nullptr;
+    m_lastClickTime = 0;
+    m_lastClickHwnd = nullptr;
     if (s_instance == this) {
         s_instance = nullptr;
     }
@@ -72,6 +78,17 @@ bool MouseHookManager::IsFileListWindow(HWND hwnd) const {
     return IsWindowClassName(hwnd, L"DirectUIHWND") || IsWindowClassName(hwnd, L"SysListView32");
 }
 
+bool MouseHookManager::IsMainWindowDescendant(HWND hwnd) const {
+    if (!m_host || !hwnd || !IsWindow(hwnd)) {
+        return false;
+    }
+    const HWND mainHwnd = m_host->GetMainHwnd();
+    if (!mainHwnd) {
+        return false;
+    }
+    return hwnd == mainHwnd || IsChild(mainHwnd, hwnd);
+}
+
 bool MouseHookManager::IsPointOnBlankFileView(POINT screenPt) {
     if (!EnsureUiaInitialized()) {
         return false;
@@ -86,7 +103,40 @@ bool MouseHookManager::IsPointOnBlankFileView(POINT screenPt) {
         return false;
     }
 
-    return ctrlType == UIA_ListControlTypeId || ctrlType == UIA_PaneControlTypeId;
+    if (ctrlType == UIA_ListControlTypeId || ctrlType == UIA_PaneControlTypeId) {
+        return true;
+    }
+
+    // In empty folders DirectUIHWND may show a centered static text label
+    // ("This folder is empty." / "此文件夹为空。"); treat it as blank if its parent is the list.
+    if (ctrlType == UIA_TextControlTypeId) {
+        wil::com_ptr<IUIAutomationTreeWalker> walker;
+        if (SUCCEEDED(m_uia->get_RawViewWalker(&walker)) && walker) {
+            wil::com_ptr<IUIAutomationElement> cur = elem;
+            for (int depth = 0; depth < 4 && cur; ++depth) {
+                wil::com_ptr<IUIAutomationElement> parent;
+                if (FAILED(walker->GetParentElement(cur.get(), &parent)) || !parent) {
+                    break;
+                }
+                CONTROLTYPEID pType = 0;
+                if (SUCCEEDED(parent->get_CurrentControlType(&pType))) {
+                    if (pType == UIA_ListItemControlTypeId ||
+                        pType == UIA_DataItemControlTypeId ||
+                        pType == UIA_HeaderItemControlTypeId ||
+                        pType == UIA_ButtonControlTypeId ||
+                        pType == UIA_TreeItemControlTypeId) {
+                        return false;
+                    }
+                    if (pType == UIA_ListControlTypeId) {
+                        return true;
+                    }
+                }
+                cur = std::move(parent);
+            }
+        }
+    }
+
+    return false;
 }
 
 std::wstring MouseHookManager::TryGetFolderPathAtPoint(POINT screenPt) {
@@ -115,7 +165,6 @@ std::wstring MouseHookManager::TryGetFolderPathAtPoint(POINT screenPt) {
             (ctrlType == UIA_ListItemControlTypeId || ctrlType == UIA_DataItemControlTypeId)) {
             wil::unique_bstr name;
             if (SUCCEEDED(current->get_CurrentName(&name)) && name && name.get()[0] != L'\0') {
-                std::error_code ec;
                 const std::filesystem::path candidate = std::filesystem::path(baseFolder) / name.get();
                 const DWORD attrs = GetFileAttributesW(candidate.c_str());
                 if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0) {
@@ -148,7 +197,7 @@ LRESULT CALLBACK MouseHookManager::MouseProc(int nCode, WPARAM wParam, LPARAM lP
     return CallNextHookEx(s_instance ? s_instance->m_hook : nullptr, nCode, wParam, lParam);
 }
 
-LRESULT MouseHookManager::OnMouseEvent(int /*nCode*/, WPARAM wParam, LPARAM lParam) {
+LRESULT MouseHookManager::OnMouseEvent(int nCode, WPARAM wParam, LPARAM lParam) {
     if (!m_host || !lParam) {
         return 0;
     }
@@ -157,8 +206,9 @@ LRESULT MouseHookManager::OnMouseEvent(int /*nCode*/, WPARAM wParam, LPARAM lPar
 
     // 1. Dismiss open bookmark popup menu chain on clicks outside popup windows.
     if (wParam == WM_LBUTTONDOWN || wParam == WM_RBUTTONDOWN ||
-        wParam == WM_MBUTTONDOWN || wParam == WM_NCLBUTTONDOWN ||
-        wParam == WM_NCRBUTTONDOWN || wParam == WM_NCMBUTTONDOWN) {
+        wParam == WM_MBUTTONDOWN || wParam == WM_XBUTTONDOWN ||
+        wParam == WM_NCLBUTTONDOWN || wParam == WM_NCRBUTTONDOWN ||
+        wParam == WM_NCMBUTTONDOWN || wParam == WM_NCXBUTTONDOWN) {
         if (auto* menuCtrl = m_host->GetBookmarkMenuController(); menuCtrl && menuCtrl->IsOpen()) {
             if (!menuCtrl->IsMenuHwnd(mhs->hwnd) && !menuCtrl->IsPointInAnyMenu(mhs->pt)) {
                 menuCtrl->DismissAll();
@@ -166,17 +216,74 @@ LRESULT MouseHookManager::OnMouseEvent(int /*nCode*/, WPARAM wParam, LPARAM lPar
         }
     }
 
-    // 2. Double-click blank area in file list -> Go Up.
+    // 2. Mouse side buttons (XButton1 = Back, XButton2 = Forward) anywhere inside MainWindow.
+    if (wParam == WM_XBUTTONDOWN || wParam == WM_NCXBUTTONDOWN) {
+        if (IsMainWindowDescendant(mhs->hwnd)) {
+            return 1;
+        }
+    }
+    if (wParam == WM_XBUTTONUP || wParam == WM_NCXBUTTONUP) {
+        if (IsMainWindowDescendant(mhs->hwnd)) {
+            const auto* mhsex = reinterpret_cast<const MOUSEHOOKSTRUCTEX*>(lParam);
+            const WORD xbtn = HIWORD(mhsex->mouseData);
+            if (xbtn == XBUTTON1) {
+                m_host->RequestGoBackFromHook();
+                return 1;
+            }
+            if (xbtn == XBUTTON2) {
+                m_host->RequestGoForwardFromHook();
+                return 1;
+            }
+        }
+    }
+
+    // 3. Double-click blank area in file list -> Go Up.
+    // Note: DirectUIHWND on Win10 does NOT have CS_DBLCLKS, so Windows only sends
+    // WM_LBUTTONDOWN (never WM_LBUTTONDBLCLK) for it. We detect double-clicks on
+    // WM_LBUTTONDOWN (when nCode == HC_ACTION) and also keep WM_LBUTTONDBLCLK for SysListView32.
+    if (wParam == WM_LBUTTONDOWN && m_host->IsBlankDoubleClickGoUpEnabled()) {
+        if (IsFileListWindow(mhs->hwnd) && !IsWindowClassName(GetFocus(), L"Edit")) {
+            const ULONGLONG now = GetTickCount64();
+            const UINT dblTime = GetDoubleClickTime();
+            const int maxDx = std::max(4, GetSystemMetrics(SM_CXDOUBLECLK) / 2);
+            const int maxDy = std::max(4, GetSystemMetrics(SM_CYDOUBLECLK) / 2);
+
+            const bool isDoubleClick =
+                (m_lastClickHwnd == mhs->hwnd) &&
+                (now - m_lastClickTime <= dblTime) &&
+                (std::abs(mhs->pt.x - m_lastClickPt.x) <= maxDx) &&
+                (std::abs(mhs->pt.y - m_lastClickPt.y) <= maxDy);
+
+            if (isDoubleClick) {
+                m_lastClickTime = 0;
+                m_lastClickHwnd = nullptr;
+                if (IsPointOnBlankFileView(mhs->pt)) {
+                    m_host->RequestGoUpFromHook();
+                    return 1;
+                }
+            } else {
+                m_lastClickTime = now;
+                m_lastClickPt = mhs->pt;
+                m_lastClickHwnd = mhs->hwnd;
+            }
+        } else {
+            m_lastClickTime = 0;
+            m_lastClickHwnd = nullptr;
+        }
+    }
+
     if (wParam == WM_LBUTTONDBLCLK && m_host->IsBlankDoubleClickGoUpEnabled()) {
         if (IsFileListWindow(mhs->hwnd) && !IsWindowClassName(GetFocus(), L"Edit")) {
             if (IsPointOnBlankFileView(mhs->pt)) {
+                m_lastClickTime = 0;
+                m_lastClickHwnd = nullptr;
                 m_host->RequestGoUpFromHook();
                 return 1;
             }
         }
     }
 
-    // 3. Middle-click folder item in file list -> Open in new background tab.
+    // 4. Middle-click folder item in file list -> Open in new background tab.
     if (wParam == WM_MBUTTONUP) {
         if (IsFileListWindow(mhs->hwnd) && !IsWindowClassName(GetFocus(), L"Edit")) {
             std::wstring folderPath = TryGetFolderPathAtPoint(mhs->pt);
@@ -187,6 +294,7 @@ LRESULT MouseHookManager::OnMouseEvent(int /*nCode*/, WPARAM wParam, LPARAM lPar
         }
     }
 
+    (void)nCode;
     return 0;
 }
 

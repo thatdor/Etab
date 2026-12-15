@@ -161,12 +161,16 @@ int main() {
         cfg.intercept_win_e = true;
         cfg.show_bookmark_bar = false;
         cfg.double_click_blank_go_up = false;
+        cfg.bookmark_max_width_dip = 96;
+        cfg.bookmark_clip_mode = etab::BookmarkClipMode::Right;
         if (!etab::SaveAppConfigAtomic(cfgPath, cfg)) {
             std::printf("[FAIL] SaveAppConfigAtomic failed\n");
             return 1;
         }
         etab::AppConfig loaded = etab::LoadAppConfig(cfgPath);
-        if (!loaded.intercept_win_e || loaded.show_bookmark_bar || loaded.double_click_blank_go_up) {
+        if (!loaded.intercept_win_e || loaded.show_bookmark_bar || loaded.double_click_blank_go_up ||
+            loaded.bookmark_max_width_dip != 96 ||
+            loaded.bookmark_clip_mode != etab::BookmarkClipMode::Right) {
             std::printf("[FAIL] M4 AppConfig roundtrip mismatch\n");
             return 1;
         }

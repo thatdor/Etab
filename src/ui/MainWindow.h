@@ -21,9 +21,11 @@
 #include <deque>
 #include <filesystem>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 namespace etab {
@@ -74,6 +76,7 @@ public:
     const TabStrip& GetTabStrip() const noexcept { return m_tabStrip; }
     const NavBar& GetNavBar() const noexcept { return m_navBar; }
     const BookmarkBar& GetBookmarkBar() const noexcept { return m_bookmarkBar; }
+    BookmarkBar& MutableBookmarkBar() noexcept { return m_bookmarkBar; }
 
     HWND Hwnd() const noexcept { return m_hwnd; }
 
@@ -90,16 +93,23 @@ public:
     BookmarkMenuController* GetBookmarkMenuController() override { return &m_bookmarkMenu; }
     bool IsBlankDoubleClickGoUpEnabled() const override { return m_config.double_click_blank_go_up; }
     void RequestGoUpFromHook() override;
+    void RequestGoBackFromHook() override;
+    void RequestGoForwardFromHook() override;
     void RequestOpenBackgroundFolderFromHook(const std::wstring& path) override;
 
     static constexpr UINT WM_APP_GO_UP = WM_APP + 10;
     static constexpr UINT WM_APP_OPEN_BG_FOLDER = WM_APP + 11;
     static constexpr UINT WM_APP_IPC_DISPATCH = WM_APP + 12;
     static constexpr UINT WM_APP_WIN_E = WM_APP + 13;
+    static constexpr UINT WM_APP_GO_BACK = WM_APP + 14;
+    static constexpr UINT WM_APP_GO_FORWARD = WM_APP + 15;
 
 private:
     std::string HandleIpcJson(const std::string& requestJson);
     void ShowSettingsMenu(POINT screenPt);
+    void OpenSettingsPage();
+    void SaveSessionAsync();
+    void JoinSessionSaveThread();
     size_t InsertTab(PCIDLIST_ABSOLUTE pidl, bool pinned);
     void LayoutChildren();
     RECT ComputeViewBounds() const;
@@ -144,6 +154,8 @@ private:
     std::deque<std::wstring> m_pendingBgFolders;
     uint64_t m_nextTabId = 1;
     bool m_sessionDirty = false;
+    std::mutex m_sessionSaveMutex;
+    std::thread m_sessionSaveThread;
 };
 
 }  // namespace etab

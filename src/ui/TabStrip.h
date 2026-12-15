@@ -21,6 +21,9 @@ struct TabStripCallbacks {
     std::function<void(size_t index)> onCloseTab;
     std::function<void()> onNewTab;
     std::function<void(size_t fromIndex, size_t toIndex)> onReorderTab;
+    std::function<void(size_t tabIndex, POINT screenPt)> onTabDragMove;
+    std::function<void(size_t tabIndex, POINT screenPt)> onTabDragEnd;
+    std::function<void()> onTabDragCancel;
     std::function<void(size_t index, POINT screenPt)> onTabContextMenu;
     std::function<void()> onMinimize;
     std::function<void()> onMaximizeRestore;

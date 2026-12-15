@@ -464,26 +464,36 @@ LRESULT TabStrip::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
         if (m_mouseDownOnTab && (wParam & MK_LBUTTON)) {
             if (!m_draggingTab) {
                 const int dragThresh = std::max(4, GetSystemMetrics(SM_CXDRAG));
-                if (std::abs(pt.x - m_dragStartPt.x) >= dragThresh) {
+                if (std::abs(pt.x - m_dragStartPt.x) >= dragThresh ||
+                    std::abs(pt.y - m_dragStartPt.y) >= dragThresh) {
                     m_draggingTab = true;
                     SetCapture(m_hwnd);
                 }
             }
             if (m_draggingTab && m_dragTabIndex < m_layouts.size()) {
-                for (size_t i = 0; i < m_layouts.size(); ++i) {
-                    if (i == m_dragTabIndex) continue;
-                    const RECT& r = m_layouts[i].tabRect;
-                    const int mid = (r.left + r.right) / 2;
-                    const bool moveRight = (i > m_dragTabIndex && pt.x > mid);
-                    const bool moveLeft = (i < m_dragTabIndex && pt.x < mid);
-                    if ((moveRight || moveLeft) && m_items[i].pinned == m_items[m_dragTabIndex].pinned) {
-                        const size_t from = m_dragTabIndex;
-                        m_dragTabIndex = i;
-                        if (m_callbacks.onReorderTab) {
-                            m_callbacks.onReorderTab(from, i);
+                RECT stripRc{};
+                GetClientRect(m_hwnd, &stripRc);
+                if (pt.y >= -Scale(12) && pt.y <= stripRc.bottom + Scale(12)) {
+                    for (size_t i = 0; i < m_layouts.size(); ++i) {
+                        if (i == m_dragTabIndex) continue;
+                        const RECT& r = m_layouts[i].tabRect;
+                        const int mid = (r.left + r.right) / 2;
+                        const bool moveRight = (i > m_dragTabIndex && pt.x > mid);
+                        const bool moveLeft = (i < m_dragTabIndex && pt.x < mid);
+                        if ((moveRight || moveLeft) && m_items[i].pinned == m_items[m_dragTabIndex].pinned) {
+                            const size_t from = m_dragTabIndex;
+                            m_dragTabIndex = i;
+                            if (m_callbacks.onReorderTab) {
+                                m_callbacks.onReorderTab(from, i);
+                            }
+                            break;
                         }
-                        break;
                     }
+                }
+                if (m_callbacks.onTabDragMove) {
+                    POINT screenPt = pt;
+                    ClientToScreen(m_hwnd, &screenPt);
+                    m_callbacks.onTabDragMove(m_dragTabIndex, screenPt);
                 }
                 return 0;
             }
@@ -530,15 +540,26 @@ LRESULT TabStrip::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
         return 0;
     }
 
-    case WM_LBUTTONUP:
-        if (m_draggingTab) {
-            ReleaseCapture();
-        }
+    case WM_LBUTTONUP: {
+        const bool wasDragging = m_draggingTab;
+        const size_t draggedIdx = m_dragTabIndex;
         m_mouseDownOnTab = false;
         m_draggingTab = false;
+        if (wasDragging) {
+            ReleaseCapture();
+            if (m_callbacks.onTabDragEnd) {
+                POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+                ClientToScreen(m_hwnd, &pt);
+                m_callbacks.onTabDragEnd(draggedIdx, pt);
+            }
+        }
         return 0;
+    }
 
     case WM_CAPTURECHANGED:
+        if (m_draggingTab && m_callbacks.onTabDragCancel) {
+            m_callbacks.onTabDragCancel();
+        }
         m_mouseDownOnTab = false;
         m_draggingTab = false;
         return 0;

@@ -326,7 +326,19 @@ bool TabSession::GoUp() {
     if (!m_browser) {
         return false;
     }
-    return SUCCEEDED(m_browser->BrowseToIDList(nullptr, SBSP_PARENT));
+    if (SUCCEEDED(m_browser->BrowseToIDList(nullptr, SBSP_PARENT))) {
+        return true;
+    }
+    // Fallback for namespaces where SBSP_PARENT fails (e.g. certain virtual/drive transitions):
+    // clone current PIDL, strip last ID, and browse directly.
+    if (m_currentPidl) {
+        UniquePidl parentPidl = ClonePidl(m_currentPidl.get());
+        if (parentPidl && ILRemoveLastID(parentPidl.get()) &&
+            !ILIsEqual(parentPidl.get(), m_currentPidl.get())) {
+            return SUCCEEDED(m_browser->BrowseToIDList(parentPidl.get(), SBSP_ABSOLUTE));
+        }
+    }
+    return false;
 }
 
 bool TabSession::Refresh() {
@@ -373,6 +385,16 @@ void TabSession::OnNavigationComplete(PCIDLIST_ABSOLUTE pidl) {
     if (pidl) {
         m_currentPidl = ClonePidl(pidl);
         RefreshMetadataFromPidl(m_currentPidl.get());
+    } else if (m_browser) {
+        wil::com_ptr<IFolderView2> fv;
+        wil::com_ptr<IPersistFolder2> pf2;
+        PIDLIST_ABSOLUTE curPidl = nullptr;
+        if (SUCCEEDED(m_browser->GetCurrentView(IID_PPV_ARGS(&fv))) && fv &&
+            SUCCEEDED(fv->GetFolder(IID_PPV_ARGS(&pf2))) && pf2 &&
+            SUCCEEDED(pf2->GetCurFolder(&curPidl)) && curPidl) {
+            m_currentPidl.reset(curPidl);
+            RefreshMetadataFromPidl(m_currentPidl.get());
+        }
     }
     ++m_navCompleteCount;
     if (!m_pendingSelectFilePath.empty()) {

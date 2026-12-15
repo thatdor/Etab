@@ -1,5 +1,6 @@
 #include "ui/NavBar.h"
 
+#include <commctrl.h>
 #include <windowsx.h>
 
 #include <algorithm>
@@ -11,10 +12,14 @@ namespace {
 constexpr wchar_t kNavBarClassName[] = L"EtabNavBar";
 constexpr int kBaseHeightDip = 36;
 constexpr wchar_t const* kNavGlyphs[] = {L"\u2190", L"\u2192", L"\u2191", L"\u21BB"};
+constexpr UINT_PTR kEditSubclassId = 1;
 
 }  // namespace
 
 NavBar::~NavBar() {
+    if (m_editHwnd && IsWindow(m_editHwnd)) {
+        RemoveWindowSubclass(m_editHwnd, &NavBar::EditSubclassProc, kEditSubclassId);
+    }
     if (m_hwnd && IsWindow(m_hwnd)) {
         DestroyWindow(m_hwnd);
     }
@@ -71,10 +76,40 @@ LRESULT CALLBACK NavBar::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
     return res;
 }
 
+LRESULT CALLBACK NavBar::EditSubclassProc(
+    HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam, UINT_PTR uIdSubclass, DWORD_PTR dwRefData) {
+    auto* self = reinterpret_cast<NavBar*>(dwRefData);
+
+    switch (msg) {
+    case WM_LBUTTONDOWN:
+        if (GetFocus() != hwnd) {
+            SetFocus(hwnd);
+            PostMessageW(hwnd, EM_SETSEL, 0, -1);
+            return 0;
+        }
+        break;
+
+    case WM_KILLFOCUS:
+        if (self) {
+            self->ExitEditMode(true);
+        }
+        break;
+
+    case WM_NCDESTROY:
+        RemoveWindowSubclass(hwnd, &NavBar::EditSubclassProc, uIdSubclass);
+        break;
+
+    default:
+        break;
+    }
+
+    return DefSubclassProc(hwnd, msg, wParam, lParam);
+}
+
 bool NavBar::Create(HWND parentHwnd, UINT dpi, NavBarCallbacks callbacks) {
     m_dpi = dpi ? dpi : 96;
     m_callbacks = std::move(callbacks);
-    m_editBrush.reset(CreateSolidBrush(RGB(241, 243, 244)));
+    m_editBrush.reset(CreateSolidBrush(RGB(255, 255, 255)));
 
     const HINSTANCE hInst = GetModuleHandleW(nullptr);
     EnsureClassRegistered(hInst);
@@ -100,7 +135,7 @@ bool NavBar::Create(HWND parentHwnd, UINT dpi, NavBarCallbacks callbacks) {
         0,
         L"EDIT",
         L"",
-        WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_LEFT | ES_AUTOHSCROLL,
+        WS_CHILD | WS_TABSTOP | ES_LEFT | ES_AUTOHSCROLL,
         0,
         0,
         100,
@@ -112,6 +147,8 @@ bool NavBar::Create(HWND parentHwnd, UINT dpi, NavBarCallbacks callbacks) {
     if (!m_editHwnd) {
         return false;
     }
+
+    SetWindowSubclass(m_editHwnd, &NavBar::EditSubclassProc, kEditSubclassId, reinterpret_cast<DWORD_PTR>(this));
 
     RebuildFont();
     LayoutControls();
@@ -206,14 +243,187 @@ void NavBar::LayoutControls() {
             editH,
             SWP_NOZORDER | SWP_NOACTIVATE);
     }
+
+    LayoutBreadcrumbs();
 }
 
-void NavBar::SetPath(std::wstring_view path) {
+void NavBar::RebuildBreadcrumbs() {
+    m_segments.clear();
+    if (m_currentPath.empty()) {
+        if (!m_displayTitle.empty()) {
+            m_segments.push_back({m_displayTitle, L"", {}});
+        }
+        LayoutBreadcrumbs();
+        return;
+    }
+
+    // Virtual shell namespace (e.g. ::{20D04FE0-...})
+    if (m_currentPath.rfind(L"::", 0) == 0 || m_currentPath.rfind(L"shell:", 0) == 0) {
+        const std::wstring label = m_displayTitle.empty() ? m_currentPath : m_displayTitle;
+        m_segments.push_back({label, m_currentPath, {}});
+        LayoutBreadcrumbs();
+        return;
+    }
+
+    std::wstring path = m_currentPath;
+    while (path.size() > 3 && (path.back() == L'\\' || path.back() == L'/')) {
+        path.pop_back();
+    }
+
+    // Drive root path: e.g. C:\ or D:\mycode\Etab
+    if (path.size() >= 2 && path[1] == L':') {
+        std::wstring root = path.substr(0, 2) + L"\\";
+        m_segments.push_back({root, root, {}});
+
+        size_t pos = (path.size() > 2 && (path[2] == L'\\' || path[2] == L'/')) ? 3 : 2;
+        std::wstring accum = root;
+        while (pos < path.size()) {
+            size_t next = path.find_first_of(L"\\/", pos);
+            std::wstring part = (next == std::wstring::npos)
+                                    ? path.substr(pos)
+                                    : path.substr(pos, next - pos);
+            if (!part.empty()) {
+                if (accum.back() != L'\\') accum.push_back(L'\\');
+                accum += part;
+                m_segments.push_back({part, accum, {}});
+            }
+            if (next == std::wstring::npos) break;
+            pos = next + 1;
+        }
+        LayoutBreadcrumbs();
+        return;
+    }
+
+    // UNC / WSL path: \\server\share\dir1\dir2
+    if (path.size() > 2 && path[0] == L'\\' && path[1] == L'\\') {
+        size_t s1 = path.find(L'\\', 2);
+        if (s1 != std::wstring::npos) {
+            size_t s2 = path.find(L'\\', s1 + 1);
+            std::wstring uncRoot = (s2 == std::wstring::npos) ? path : path.substr(0, s2);
+            m_segments.push_back({uncRoot, uncRoot, {}});
+            if (s2 != std::wstring::npos) {
+                size_t pos = s2 + 1;
+                std::wstring accum = uncRoot;
+                while (pos < path.size()) {
+                    size_t next = path.find(L'\\', pos);
+                    std::wstring part = (next == std::wstring::npos)
+                                            ? path.substr(pos)
+                                            : path.substr(pos, next - pos);
+                    if (!part.empty()) {
+                        accum.push_back(L'\\');
+                        accum += part;
+                        m_segments.push_back({part, accum, {}});
+                    }
+                    if (next == std::wstring::npos) break;
+                    pos = next + 1;
+                }
+            }
+            LayoutBreadcrumbs();
+            return;
+        }
+    }
+
+    m_segments.push_back({m_displayTitle.empty() ? path : m_displayTitle, path, {}});
+    LayoutBreadcrumbs();
+}
+
+void NavBar::LayoutBreadcrumbs() {
+    m_sepRects.clear();
+    m_firstVisibleSegment = 0;
+    m_hasOverflowSegments = false;
+    m_overflowSegRect = {};
+
+    for (auto& seg : m_segments) {
+        seg.rect = {};
+    }
+    if (!m_hwnd || m_segments.empty()) {
+        return;
+    }
+
+    const int leftEdge = m_addressBoxRect.left + Scale(4);
+    const int rightEdge = m_buttonRects[static_cast<size_t>(ButtonId::Star)].left - Scale(6);
+    const int availW = std::max(0, rightEdge - leftEdge);
+    if (availW <= Scale(24)) {
+        return;
+    }
+
+    const int top = m_addressBoxRect.top + Scale(2);
+    const int bottom = m_addressBoxRect.bottom - Scale(2);
+    const int segPadX = Scale(6);
+    const int sepW = Scale(12);
+    const int overflowW = Scale(20);
+
+    HDC hdc = GetDC(m_hwnd);
+    HGDIOBJ oldFont = (hdc && m_font) ? SelectObject(hdc, m_font.get()) : nullptr;
+
+    std::vector<int> widths(m_segments.size(), Scale(36));
+    for (size_t i = 0; i < m_segments.size(); ++i) {
+        if (hdc && !m_segments[i].label.empty()) {
+            RECT tr{};
+            DrawTextW(
+                hdc,
+                m_segments[i].label.c_str(),
+                static_cast<int>(m_segments[i].label.size()),
+                &tr,
+                DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
+            widths[i] = std::min<int>(Scale(180), (tr.right - tr.left) + segPadX * 2);
+        }
+    }
+
+    if (hdc && oldFont) {
+        SelectObject(hdc, oldFont);
+    }
+    if (hdc) {
+        ReleaseDC(m_hwnd, hdc);
+    }
+
+    // Fit rightmost segments first if path exceeds address bar width.
+    int totalW = 0;
+    size_t firstVis = m_segments.size();
+    for (size_t i = m_segments.size(); i-- > 0;) {
+        const int extraSep = (firstVis < m_segments.size()) ? sepW : 0;
+        const int overflowReserve = (i > 0) ? (overflowW + sepW) : 0;
+        if (totalW + widths[i] + extraSep + overflowReserve > availW && firstVis < m_segments.size()) {
+            break;
+        }
+        totalW += widths[i] + extraSep;
+        firstVis = i;
+    }
+
+    m_firstVisibleSegment = firstVis;
+    m_hasOverflowSegments = (firstVis > 0);
+
+    int curX = leftEdge;
+    if (m_hasOverflowSegments) {
+        m_overflowSegRect = RECT{curX, top, curX + overflowW, bottom};
+        curX += overflowW;
+        m_sepRects.push_back(RECT{curX, top, curX + sepW, bottom});
+        curX += sepW;
+    }
+
+    for (size_t i = firstVis; i < m_segments.size(); ++i) {
+        const int w = std::min<int>(widths[i], std::max<int>(Scale(24), rightEdge - curX));
+        m_segments[i].rect = RECT{curX, top, curX + w, bottom};
+        curX += w;
+        if (i + 1 < m_segments.size() && curX + sepW < rightEdge) {
+            m_sepRects.push_back(RECT{curX, top, curX + sepW, bottom});
+            curX += sepW;
+        }
+    }
+}
+
+void NavBar::SetPath(std::wstring_view path, std::wstring_view displayTitle) {
     m_currentPath.assign(path);
+    m_displayTitle.assign(displayTitle);
+    RebuildBreadcrumbs();
+
     if (m_editHwnd && IsWindow(m_editHwnd)) {
-        if (GetFocus() != m_editHwnd) {
+        if (!m_editMode || GetFocus() != m_editHwnd) {
             SetWindowTextW(m_editHwnd, m_currentPath.c_str());
         }
+    }
+    if (m_hwnd && IsWindow(m_hwnd)) {
+        InvalidateRect(m_hwnd, nullptr, FALSE);
     }
 }
 
@@ -226,12 +436,69 @@ void NavBar::SetBookmarked(bool bookmarked) {
     }
 }
 
-void NavBar::FocusAddressBar() {
+void NavBar::EnterEditMode() {
     if (!m_editHwnd || !IsWindow(m_editHwnd)) {
         return;
     }
+    m_editMode = true;
+    SetWindowTextW(m_editHwnd, m_currentPath.c_str());
+    ShowWindow(m_editHwnd, SW_SHOW);
     SetFocus(m_editHwnd);
     SendMessageW(m_editHwnd, EM_SETSEL, 0, -1);
+    if (m_hwnd && IsWindow(m_hwnd)) {
+        InvalidateRect(m_hwnd, nullptr, FALSE);
+    }
+}
+
+void NavBar::ExitEditMode(bool restoreText) {
+    if (!m_editMode) {
+        return;
+    }
+    m_editMode = false;
+    if (m_editHwnd && IsWindow(m_editHwnd)) {
+        if (restoreText) {
+            SetWindowTextW(m_editHwnd, m_currentPath.c_str());
+        }
+        ShowWindow(m_editHwnd, SW_HIDE);
+    }
+    if (m_hwnd && IsWindow(m_hwnd)) {
+        InvalidateRect(m_hwnd, nullptr, FALSE);
+    }
+}
+
+void NavBar::FocusAddressBar() {
+    EnterEditMode();
+}
+
+void NavBar::ShowOverflowBreadcrumbsMenu() {
+    if (!m_hasOverflowSegments || m_firstVisibleSegment == 0) {
+        return;
+    }
+    HMENU menu = CreatePopupMenu();
+    if (!menu) {
+        return;
+    }
+    for (size_t i = 0; i < m_firstVisibleSegment; ++i) {
+        AppendMenuW(menu, MF_STRING, static_cast<UINT_PTR>(i + 1), m_segments[i].label.c_str());
+    }
+    POINT pt{m_overflowSegRect.left, m_overflowSegRect.bottom + 2};
+    ClientToScreen(m_hwnd, &pt);
+    const UINT cmd = TrackPopupMenu(
+        menu,
+        TPM_RETURNCMD | TPM_NONOTIFY | TPM_LEFTBUTTON,
+        pt.x,
+        pt.y,
+        0,
+        m_hwnd,
+        nullptr);
+    DestroyMenu(menu);
+
+    if (cmd > 0 && cmd <= m_firstVisibleSegment) {
+        const std::wstring& target = m_segments[cmd - 1].targetPath;
+        if (!target.empty() && m_callbacks.onNavigatePath) {
+            m_callbacks.onNavigatePath(target);
+        }
+    }
 }
 
 std::wstring NavBar::ReadEditText() const {
@@ -255,6 +522,7 @@ bool NavBar::HandleEditKey(const MSG& msg) {
 
     if (msg.wParam == VK_RETURN) {
         const std::wstring text = ReadEditText();
+        ExitEditMode(false);
         if (m_callbacks.onNavigatePath && !text.empty()) {
             m_callbacks.onNavigatePath(text);
         }
@@ -262,9 +530,7 @@ bool NavBar::HandleEditKey(const MSG& msg) {
     }
 
     if (msg.wParam == VK_ESCAPE) {
-        if (m_editHwnd) {
-            SetWindowTextW(m_editHwnd, m_currentPath.c_str());
-        }
+        ExitEditMode(true);
         if (m_callbacks.onEscapeAddressBar) {
             m_callbacks.onEscapeAddressBar();
         }
@@ -284,6 +550,18 @@ bool NavBar::HandleEditKey(const MSG& msg) {
 int NavBar::HitTestButton(POINT pt) const noexcept {
     for (size_t i = 0; i < m_buttonRects.size(); ++i) {
         if (PtInRect(&m_buttonRects[i], pt)) {
+            return static_cast<int>(i);
+        }
+    }
+    return -1;
+}
+
+int NavBar::HitTestSegment(POINT pt) const noexcept {
+    if (m_editMode) {
+        return -1;
+    }
+    for (size_t i = m_firstVisibleSegment; i < m_segments.size(); ++i) {
+        if (!IsRectEmpty(&m_segments[i].rect) && PtInRect(&m_segments[i].rect, pt)) {
             return static_cast<int>(i);
         }
     }
@@ -327,8 +605,10 @@ void NavBar::Paint(HDC hdc) {
         DrawTextW(memDc, kNavGlyphs[i], -1, &br, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
     }
 
-    HBRUSH addrBrush = CreateSolidBrush(RGB(241, 243, 244));
-    HPEN addrPen = CreatePen(PS_SOLID, 1, RGB(218, 220, 224));
+    const COLORREF boxFill = m_editMode ? RGB(255, 255, 255) : RGB(241, 243, 244);
+    const COLORREF boxBorder = m_editMode ? RGB(26, 115, 232) : RGB(218, 220, 224);
+    HBRUSH addrBrush = CreateSolidBrush(boxFill);
+    HPEN addrPen = CreatePen(PS_SOLID, 1, boxBorder);
     HGDIOBJ prevBrush = SelectObject(memDc, addrBrush);
     HGDIOBJ prevPen = SelectObject(memDc, addrPen);
     Rectangle(memDc, m_addressBoxRect.left, m_addressBoxRect.top, m_addressBoxRect.right, m_addressBoxRect.bottom);
@@ -336,6 +616,46 @@ void NavBar::Paint(HDC hdc) {
     SelectObject(memDc, prevBrush);
     DeleteObject(addrPen);
     DeleteObject(addrBrush);
+
+    // Breadcrumb segments when not editing
+    if (!m_editMode) {
+        if (m_hasOverflowSegments && !IsRectEmpty(&m_overflowSegRect)) {
+            if (m_hoverOverflowSeg) {
+                HBRUSH segHover = CreateSolidBrush(RGB(220, 224, 230));
+                FillRect(memDc, &m_overflowSegRect, segHover);
+                DeleteObject(segHover);
+            }
+            RECT ovRc = m_overflowSegRect;
+            SetTextColor(memDc, RGB(95, 99, 104));
+            DrawTextW(memDc, L"\u00AB", 1, &ovRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        }
+
+        for (const auto& sepRc : m_sepRects) {
+            RECT sr = sepRc;
+            SetTextColor(memDc, RGB(128, 134, 139));
+            DrawTextW(memDc, L"\u203A", 1, &sr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        }
+
+        for (size_t i = m_firstVisibleSegment; i < m_segments.size(); ++i) {
+            const auto& seg = m_segments[i];
+            if (IsRectEmpty(&seg.rect)) continue;
+            if (static_cast<int>(i) == m_hoverSegment) {
+                HBRUSH segHover = CreateSolidBrush(RGB(220, 224, 230));
+                FillRect(memDc, &seg.rect, segHover);
+                DeleteObject(segHover);
+            }
+            RECT tr = seg.rect;
+            tr.left += Scale(4);
+            tr.right -= Scale(4);
+            SetTextColor(memDc, (i + 1 == m_segments.size()) ? RGB(32, 33, 36) : RGB(80, 84, 90));
+            DrawTextW(
+                memDc,
+                seg.label.c_str(),
+                static_cast<int>(seg.label.size()),
+                &tr,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+        }
+    }
 
     // Bookmark star inside right end of address box
     RECT starRc = m_buttonRects[static_cast<size_t>(ButtonId::Star)];
@@ -380,7 +700,7 @@ LRESULT NavBar::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
     case WM_CTLCOLOREDIT: {
         HDC editDc = reinterpret_cast<HDC>(wParam);
         SetTextColor(editDc, RGB(32, 33, 36));
-        SetBkColor(editDc, RGB(241, 243, 244));
+        SetBkColor(editDc, RGB(255, 255, 255));
         return reinterpret_cast<LRESULT>(m_editBrush.get());
     }
 
@@ -399,9 +719,14 @@ LRESULT NavBar::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             m_trackingMouse = true;
         }
         POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
-        int hit = HitTestButton(pt);
-        if (hit != m_hoverButton) {
-            m_hoverButton = hit;
+        const int hitBtn = HitTestButton(pt);
+        const int hitSeg = (hitBtn < 0) ? HitTestSegment(pt) : -1;
+        const bool hitOv = (!m_editMode && hitBtn < 0 && hitSeg < 0 && m_hasOverflowSegments &&
+                            PtInRect(&m_overflowSegRect, pt));
+        if (hitBtn != m_hoverButton || hitSeg != m_hoverSegment || hitOv != m_hoverOverflowSeg) {
+            m_hoverButton = hitBtn;
+            m_hoverSegment = hitSeg;
+            m_hoverOverflowSeg = hitOv;
             InvalidateRect(m_hwnd, nullptr, FALSE);
         }
         return 0;
@@ -409,31 +734,37 @@ LRESULT NavBar::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
 
     case WM_MOUSELEAVE:
         m_trackingMouse = false;
-        if (m_hoverButton != -1) {
+        if (m_hoverButton != -1 || m_hoverSegment != -1 || m_hoverOverflowSeg) {
             m_hoverButton = -1;
+            m_hoverSegment = -1;
+            m_hoverOverflowSeg = false;
             InvalidateRect(m_hwnd, nullptr, FALSE);
         }
         return 0;
 
     case WM_LBUTTONDOWN: {
         POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
-        int hit = HitTestButton(pt);
-        switch (static_cast<ButtonId>(hit)) {
+        const int hitBtn = HitTestButton(pt);
+        switch (static_cast<ButtonId>(hitBtn)) {
         case ButtonId::Back:
+            ExitEditMode(false);
             if (m_callbacks.onBack) m_callbacks.onBack();
-            break;
+            return 0;
         case ButtonId::Forward:
+            ExitEditMode(false);
             if (m_callbacks.onForward) m_callbacks.onForward();
-            break;
+            return 0;
         case ButtonId::Up:
+            ExitEditMode(false);
             if (m_callbacks.onUp) m_callbacks.onUp();
-            break;
+            return 0;
         case ButtonId::Refresh:
+            ExitEditMode(false);
             if (m_callbacks.onRefresh) m_callbacks.onRefresh();
-            break;
+            return 0;
         case ButtonId::Star:
             if (m_callbacks.onToggleBookmark) m_callbacks.onToggleBookmark();
-            break;
+            return 0;
         case ButtonId::Menu:
             if (m_callbacks.onOpenMenu) {
                 const RECT& mr = m_buttonRects[static_cast<size_t>(ButtonId::Menu)];
@@ -441,9 +772,26 @@ LRESULT NavBar::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                 ClientToScreen(m_hwnd, &screenPt);
                 m_callbacks.onOpenMenu(screenPt);
             }
-            break;
+            return 0;
         default:
             break;
+        }
+
+        if (!m_editMode && PtInRect(&m_addressBoxRect, pt)) {
+            if (m_hasOverflowSegments && PtInRect(&m_overflowSegRect, pt)) {
+                ShowOverflowBreadcrumbsMenu();
+                return 0;
+            }
+            const int segIdx = HitTestSegment(pt);
+            if (segIdx >= 0 && static_cast<size_t>(segIdx) < m_segments.size()) {
+                const std::wstring target = m_segments[static_cast<size_t>(segIdx)].targetPath;
+                if (!target.empty() && m_callbacks.onNavigatePath) {
+                    m_callbacks.onNavigatePath(target);
+                }
+                return 0;
+            }
+            EnterEditMode();
+            return 0;
         }
         return 0;
     }

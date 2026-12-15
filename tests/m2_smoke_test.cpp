@@ -271,6 +271,30 @@ int main() {
         }
         PumpMessagesFor(150);
 
+        // Verify Explorer-style breadcrumb segments for childDir
+        const auto& segs = win.GetNavBar().Segments();
+        if (segs.size() < 3 ||
+            segs.back().label != L"child_dir" ||
+            !PathsEqualInsensitive(segs[segs.size() - 2].targetPath, parentDir.wstring())) {
+            std::printf("[FAIL] NavBar breadcrumb segments mismatch for childDir (count=%zu)\n", segs.size());
+            return 1;
+        }
+        std::printf("[PASS] NavBar Explorer breadcrumbs verified (%zu segments)\n", segs.size());
+
+        // Verify dragging a tab onto BookmarkBar adds a bookmark
+        win.MutableBookmarkBar().Refresh();
+        RECT bmBarRc{};
+        GetWindowRect(win.GetBookmarkBar().Hwnd(), &bmBarRc);
+        const size_t bmRootsBefore = win.Bookmarks().Roots().size();
+        const POINT dropPt{bmBarRc.right - 24, (bmBarRc.top + bmBarRc.bottom) / 2};
+        if (!win.MutableBookmarkBar().CommitExternalBookmarkDrop(L"DraggedChild", childDir.wstring(), dropPt) ||
+            win.Bookmarks().Roots().size() != bmRootsBefore + 1) {
+            std::printf("[FAIL] CommitExternalBookmarkDrop failed (rootsBefore=%zu, rootsAfter=%zu)\n",
+                        bmRootsBefore, win.Bookmarks().Roots().size());
+            return 1;
+        }
+        std::printf("[PASS] Tab drag-to-BookmarkBar verified\n");
+
         HWND directUi = FindDescendantByClass(win.TabAt(goUpTabIdx)->ContainerHwnd(), L"DirectUIHWND");
         if (!directUi) {
             std::printf("[FAIL] Could not find DirectUIHWND inside active TabSession\n");
