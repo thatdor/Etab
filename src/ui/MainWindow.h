@@ -108,6 +108,7 @@ private:
     std::string HandleIpcJson(const std::string& requestJson);
     void ShowSettingsMenu(POINT screenPt);
     void OpenSettingsPage();
+    void ImportOneCommanderBookmarks();
     void SaveSessionAsync();
     void JoinSessionSaveThread();
     size_t InsertTab(PCIDLIST_ABSOLUTE pidl, bool pinned);

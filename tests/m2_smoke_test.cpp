@@ -15,6 +15,7 @@
 #include <cstdio>
 #include <cwctype>
 #include <filesystem>
+#include <fstream>
 #include <functional>
 #include <string>
 #include <vector>
@@ -295,7 +296,10 @@ int main() {
         }
         std::printf("[PASS] Tab drag-to-BookmarkBar verified\n");
 
-        HWND directUi = FindDescendantByClass(win.TabAt(goUpTabIdx)->ContainerHwnd(), L"DirectUIHWND");
+        SetWindowPos(win.Hwnd(), HWND_TOPMOST, 80, 60, 1000, 680, SWP_NOACTIVATE);
+        PumpMessagesFor(100);
+        HWND defView = FindDescendantByClass(win.TabAt(goUpTabIdx)->ContainerHwnd(), L"SHELLDLL_DefView");
+        HWND directUi = defView ? FindDescendantByClass(defView, L"DirectUIHWND") : nullptr;
         if (!directUi) {
             std::printf("[FAIL] Could not find DirectUIHWND inside active TabSession\n");
             return 1;
@@ -344,6 +348,33 @@ int main() {
             return 1;
         }
         std::printf("[PASS] Tab pinning and CloseOtherTabs verified\n");
+
+        // Verify OneCommander Favorites.json import & deduplication
+        {
+            const std::filesystem::path ocPath = dataDir / L"oc_favorites.json";
+            {
+                std::ofstream ofs(ocPath, std::ios::binary);
+                ofs << R"([
+  {"FullPath":"D:\\code","Project":"favor","Alias":"","IsFolder":true},
+  {"FullPath":"\\\\192.168.20.11\\build_output","Project":"favor","Alias":"","IsFolder":true},
+  {"FullPath":"\\","Project":"sys","Alias":"此计算机","IsFolder":true},
+  {"FullPath":"%RecycleBin%","Project":"sys","Alias":"回收站","IsFolder":true}
+])";
+            }
+            etab::BookmarkModel ocModel;
+            const size_t firstCount = ocModel.ImportFromOneCommander(ocPath, false);
+            const size_t secondCount = ocModel.ImportFromOneCommander(ocPath, false);
+            if (firstCount != 4 || secondCount != 0 || ocModel.Roots().size() != 2 ||
+                ocModel.Roots()[0].children.size() != 2 ||
+                ocModel.Roots()[0].children[0].title != L"code" ||
+                ocModel.Roots()[1].children[0].path != L"shell:MyComputerFolder" ||
+                ocModel.Roots()[1].children[1].path != L"shell:RecycleBinFolder") {
+                std::printf("[FAIL] OneCommander importer unit check failed (first=%zu, second=%zu)\n",
+                            firstCount, secondCount);
+                return 1;
+            }
+            std::printf("[PASS] OneCommander Favorites.json import & deduplication verified\n");
+        }
 
         win.Destroy();
         PumpMessagesFor(100);

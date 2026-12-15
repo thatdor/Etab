@@ -412,4 +412,128 @@ bool BookmarkModel::RemoveByPath(std::wstring_view path) {
     return RemoveByPathRecursive(m_roots, NormalizePathForCompare(path));
 }
 
+std::filesystem::path BookmarkModel::DefaultOneCommanderFavoritesPath() {
+    std::wstring localApp = GetKnownFolderPath(FOLDERID_LocalAppData);
+    if (localApp.empty()) {
+        return {};
+    }
+    return std::filesystem::path(localApp) / L"OneCommander" / L"Settings" / L"Favorites.json";
+}
+
+size_t BookmarkModel::ImportFromOneCommander(const std::filesystem::path& favoritesJsonPath,
+                                             bool replaceExisting) {
+    std::error_code ec;
+    if (favoritesJsonPath.empty() || !std::filesystem::exists(favoritesJsonPath, ec)) {
+        return 0;
+    }
+
+    std::ifstream ifs(favoritesJsonPath, std::ios::binary);
+    if (!ifs.is_open()) {
+        return 0;
+    }
+
+    std::ostringstream ss;
+    ss << ifs.rdbuf();
+    const std::string content = ss.str();
+    if (content.empty()) {
+        return 0;
+    }
+
+    nlohmann::json j;
+    try {
+        j = nlohmann::json::parse(content);
+    } catch (...) {
+        return 0;
+    }
+    if (!j.is_array()) {
+        return 0;
+    }
+
+    if (replaceExisting) {
+        m_roots.clear();
+        m_nextId = 1;
+    }
+
+    auto findOrCreateProjectFolder = [&](const std::wstring& projectName) -> std::string {
+        if (projectName.empty()) {
+            return {};
+        }
+        for (const auto& root : m_roots) {
+            if (root.type == BookmarkNodeType::Folder &&
+                _wcsicmp(root.title.c_str(), projectName.c_str()) == 0) {
+                return root.id;
+            }
+        }
+        return AddFolder("", -1, projectName);
+    };
+
+    auto containerHasPath = [&](const std::string& folderId, const std::wstring& normPath) -> bool {
+        const std::vector<BookmarkNode>* list = &m_roots;
+        if (!folderId.empty()) {
+            const BookmarkNode* folder = FindNode(folderId);
+            if (!folder || folder->type != BookmarkNodeType::Folder) {
+                return false;
+            }
+            list = &folder->children;
+        }
+        for (const auto& node : *list) {
+            if (node.type == BookmarkNodeType::Bookmark &&
+                NormalizePathForCompare(node.path) == normPath) {
+                return true;
+            }
+        }
+        return false;
+    };
+
+    size_t importedCount = 0;
+    for (const auto& item : j) {
+        if (!item.is_object()) {
+            continue;
+        }
+        if (!item.contains("FullPath") || !item["FullPath"].is_string()) {
+            continue;
+        }
+
+        std::wstring rawPath = Utf8ToWide(item["FullPath"].get<std::string>());
+        if (rawPath.empty()) {
+            continue;
+        }
+
+        std::wstring targetPath = rawPath;
+        if (rawPath == L"\\") {
+            targetPath = L"shell:MyComputerFolder";
+        } else if (_wcsicmp(rawPath.c_str(), L"%RecycleBin%") == 0) {
+            targetPath = L"shell:RecycleBinFolder";
+        }
+
+        std::wstring title;
+        if (item.contains("Alias") && item["Alias"].is_string()) {
+            title = Utf8ToWide(item["Alias"].get<std::string>());
+        }
+        if (title.empty()) {
+            std::filesystem::path p(rawPath);
+            title = p.filename().wstring();
+            if (title.empty()) {
+                title = rawPath;
+            }
+        }
+
+        std::wstring projectName;
+        if (item.contains("Project") && item["Project"].is_string()) {
+            projectName = Utf8ToWide(item["Project"].get<std::string>());
+        }
+
+        const std::string folderId = findOrCreateProjectFolder(projectName);
+        const std::wstring normTarget = NormalizePathForCompare(targetPath);
+        if (containerHasPath(folderId, normTarget)) {
+            continue;
+        }
+
+        AddBookmark(folderId, -1, std::move(title), std::move(targetPath));
+        ++importedCount;
+    }
+
+    return importedCount;
+}
+
 }  // namespace etab

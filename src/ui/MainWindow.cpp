@@ -816,6 +816,7 @@ void MainWindow::ShowSettingsMenu(POINT screenPt) {
         kCfgTakeoverFolder = 106,
         kCfgInterceptWinE = 107,
         kCfgOpenDataDir = 108,
+        kCfgImportOneCommander = 109,
     };
 
     HMENU menu = CreatePopupMenu();
@@ -846,6 +847,7 @@ void MainWindow::ShowSettingsMenu(POINT screenPt) {
         kCfgInterceptWinE,
         L"[可选] 接管 Win+E 快捷键");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING, kCfgImportOneCommander, L"导入 OneCommander 收藏夹");
     AppendMenuW(menu, MF_STRING, kCfgOpenDataDir, L"打开配置与数据目录");
 
     const UINT cmd = TrackPopupMenu(
@@ -902,6 +904,9 @@ void MainWindow::ShowSettingsMenu(POINT screenPt) {
         }
         saveConfig = true;
         break;
+    case kCfgImportOneCommander:
+        ImportOneCommanderBookmarks();
+        break;
     case kCfgOpenDataDir:
         if (!m_dataDir.empty()) {
             OpenNewTabPath(m_dataDir.wstring(), true);
@@ -954,6 +959,34 @@ void MainWindow::OpenSettingsPage() {
 
     if (!m_configPath.empty()) {
         SaveAppConfigAtomic(m_configPath, m_config);
+    }
+}
+
+void MainWindow::ImportOneCommanderBookmarks() {
+    const std::filesystem::path ocPath = BookmarkModel::DefaultOneCommanderFavoritesPath();
+    std::error_code ec;
+    if (ocPath.empty() || !std::filesystem::exists(ocPath, ec)) {
+        MessageBoxW(
+            m_hwnd,
+            L"未在本机找到 OneCommander 收藏夹文件 (%LOCALAPPDATA%\\OneCommander\\Settings\\Favorites.json)。",
+            L"导入 OneCommander 收藏夹",
+            MB_OK | MB_ICONINFORMATION);
+        return;
+    }
+
+    const size_t imported = m_bookmarks.ImportFromOneCommander(ocPath, false);
+    if (imported > 0) {
+        SaveBookmarksNow();
+        m_bookmarkBar.Refresh();
+        SyncUiWithActiveTab();
+        const std::wstring msg = L"已成功导入 " + std::to_wstring(imported) + L" 条 OneCommander 收藏夹记录。";
+        MessageBoxW(m_hwnd, msg.c_str(), L"导入 OneCommander 收藏夹", MB_OK | MB_ICONINFORMATION);
+    } else {
+        MessageBoxW(
+            m_hwnd,
+            L"OneCommander 收藏夹中的条目均已存在或为空，未新增条目。",
+            L"导入 OneCommander 收藏夹",
+            MB_OK | MB_ICONINFORMATION);
     }
 }
 

@@ -47,6 +47,10 @@ public:
     bool ContainsPath(std::wstring_view path) const;
     bool RemoveByPath(std::wstring_view path);
 
+    static std::filesystem::path DefaultOneCommanderFavoritesPath();
+    size_t ImportFromOneCommander(const std::filesystem::path& favoritesJsonPath,
+                                  bool replaceExisting = false);
+
 private:
     std::string GenerateId(bool isFolder);
     void SyncNextIdFromTree(const std::vector<BookmarkNode>& nodes);
