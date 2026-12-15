@@ -20,8 +20,10 @@ struct BreadcrumbSegment {
 struct NavBarCallbacks {
     std::function<void()> onBack;
     std::function<void()> onForward;
+    std::function<void(POINT screenPt)> onShowRecentLocations;
     std::function<void()> onUp;
     std::function<void()> onRefresh;
+    std::function<void()> onNewFolder;
     std::function<void()> onToggleBookmark;
     std::function<void(POINT screenPt)> onOpenMenu;
     std::function<void(std::wstring_view path)> onNavigatePath;
@@ -43,6 +45,7 @@ public:
 
     void SetPath(std::wstring_view path, std::wstring_view displayTitle = {});
     void SetBookmarked(bool bookmarked);
+    void SetNavigationState(bool canBack, bool canForward, bool hasRecent, bool canCreateFolder);
     void FocusAddressBar();
     bool HandleEditKey(const MSG& msg);
 
@@ -56,11 +59,13 @@ private:
     enum class ButtonId : int {
         Back = 0,
         Forward = 1,
-        Up = 2,
-        Refresh = 3,
-        Star = 4,
-        Menu = 5,
-        Count = 6
+        Recent = 2,
+        Up = 3,
+        Refresh = 4,
+        NewFolder = 5,
+        Star = 6,
+        Menu = 7,
+        Count = 8
     };
 
     int Scale(int dip) const noexcept;
@@ -71,6 +76,8 @@ private:
     void EnterEditMode();
     void ExitEditMode(bool restoreText);
     void ShowOverflowBreadcrumbsMenu();
+    bool IsButtonEnabled(ButtonId id) const noexcept;
+    void UpdateTooltip(int hoverBtn);
     int HitTestButton(POINT pt) const noexcept;
     int HitTestSegment(POINT pt) const noexcept;
     void Paint(HDC hdc);
@@ -84,15 +91,23 @@ private:
 
     HWND m_hwnd = nullptr;
     HWND m_editHwnd = nullptr;
+    HWND m_tooltipHwnd = nullptr;
     UINT m_dpi = 96;
     wil::unique_hfont m_font;
+    wil::unique_hfont m_iconFont;
+    wil::unique_hfont m_smallIconFont;
     wil::unique_hbrush m_editBrush;
     NavBarCallbacks m_callbacks;
 
     std::wstring m_currentPath;
     std::wstring m_displayTitle;
+    std::wstring m_lastTooltipText;
     bool m_bookmarked = false;
     bool m_editMode = false;
+    bool m_canBack = false;
+    bool m_canForward = false;
+    bool m_hasRecent = false;
+    bool m_canCreateFolder = false;
 
     std::vector<BreadcrumbSegment> m_segments;
     size_t m_firstVisibleSegment = 0;
@@ -101,6 +116,7 @@ private:
     std::vector<RECT> m_sepRects;
 
     std::array<RECT, static_cast<size_t>(ButtonId::Count)> m_buttonRects{};
+    int m_dividerX = -1;
     RECT m_addressBoxRect{};
     int m_hoverButton = -1;
     int m_hoverSegment = -1;

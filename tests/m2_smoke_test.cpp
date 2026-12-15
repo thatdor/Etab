@@ -506,10 +506,148 @@ int main() {
                 return 1;
             }
             std::printf("[PASS] BookmarkBar message-level horizontal reorder & drop-into-folder verified\n");
+
+            // 3) Verify BookmarkBar folder button clearance (no dropdown triangle overlap)
+            win.Bookmarks().MutableRoots().clear();
+            win.Bookmarks().AddFolder("", -1, L"favor");
+            win.MutableBookmarkBar().Refresh();
+            PumpMessagesFor(30);
+            auto rFavor = win.GetBookmarkBar().ItemRectForRootIndex(0);
+            if (!rFavor) {
+                std::printf("[FAIL] Missing favor folder layout rect\n");
+                return 1;
+            }
+            const UINT barDpi = GetDpiForWindow(win.Hwnd());
+            LOGFONTW lf{};
+            lf.lfHeight = -MulDiv(9, static_cast<int>(barDpi ? barDpi : 96), 72);
+            lf.lfWeight = FW_NORMAL;
+            lf.lfCharSet = DEFAULT_CHARSET;
+            lf.lfQuality = CLEARTYPE_QUALITY;
+            wcscpy_s(lf.lfFaceName, L"Segoe UI");
+            HFONT measureFont = CreateFontIndirectW(&lf);
+            HDC barDc = GetDC(barHwnd);
+            HGDIOBJ prevMeasureFont = (barDc && measureFont) ? SelectObject(barDc, measureFont) : nullptr;
+            RECT favorTextRc{};
+            DrawTextW(barDc, L"favor", 5, &favorTextRc, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
+            if (barDc && prevMeasureFont) SelectObject(barDc, prevMeasureFont);
+            if (barDc) ReleaseDC(barHwnd, barDc);
+            if (measureFont) DeleteObject(measureFont);
+            const int favorTextW = favorTextRc.right - favorTextRc.left;
+            const int favorBtnW = rFavor->right - rFavor->left;
+            const int minReserve = MulDiv(45, static_cast<int>(barDpi ? barDpi : 96), 96);
+            if (favorBtnW < favorTextW + minReserve) {
+                std::printf("[FAIL] BookmarkBar folder clearance too small: btnW=%d, textW=%d, minReserve=%d\n",
+                            favorBtnW, favorTextW, minReserve);
+                return 1;
+            }
+            std::printf("[PASS] BookmarkBar folder triangle clearance verified (btnW=%d, textW=%d)\n",
+                        favorBtnW, favorTextW);
+        }
+
+        // Verify TabSession navigation history & CreateNewFolderInActiveTab
+        std::wstring createdFolder1;
+        std::wstring createdFolder2;
+        {
+            const size_t histTabIdx = win.OpenNewTabPath(parentDir.wstring(), true);
+            if (!PumpUntil(10000, [&]() {
+                    auto* t = win.TabAt(histTabIdx);
+                    return t && t->HasCompletedNavigation() &&
+                           PathsEqualInsensitive(t->CurrentFileSystemPath(), parentDir.wstring());
+                })) {
+                std::printf("[FAIL] History test initial navigation timed out\n");
+                return 1;
+            }
+
+            auto* histTab = win.TabAt(histTabIdx);
+            const uint32_t c1 = histTab->NavigationCompleteCount();
+            histTab->NavigateToPath(childDir.wstring());
+            if (!PumpUntil(10000, [&]() {
+                    return histTab->NavigationCompleteCount() > c1 &&
+                           PathsEqualInsensitive(histTab->CurrentFileSystemPath(), childDir.wstring());
+                })) {
+                std::printf("[FAIL] History test step 2 (childDir) timed out\n");
+                return 1;
+            }
+
+            const uint32_t c2 = histTab->NavigationCompleteCount();
+            histTab->NavigateToPath(nestedTargetDir.wstring());
+            if (!PumpUntil(10000, [&]() {
+                    return histTab->NavigationCompleteCount() > c2 &&
+                           PathsEqualInsensitive(histTab->CurrentFileSystemPath(), nestedTargetDir.wstring());
+                })) {
+                std::printf("[FAIL] History test step 3 (nestedTargetDir) timed out\n");
+                return 1;
+            }
+
+            if (histTab->History().size() < 3 || !histTab->CanGoBack() || histTab->CanGoForward()) {
+                std::printf("[FAIL] History state unexpected (size=%zu, back=%d, fwd=%d)\n",
+                            histTab->History().size(),
+                            histTab->CanGoBack() ? 1 : 0,
+                            histTab->CanGoForward() ? 1 : 0);
+                return 1;
+            }
+
+            const uint32_t c3 = histTab->NavigationCompleteCount();
+            if (!histTab->NavigateToHistoryIndex(0) ||
+                !PumpUntil(10000, [&]() {
+                    return histTab->NavigationCompleteCount() > c3 &&
+                           PathsEqualInsensitive(histTab->CurrentFileSystemPath(), parentDir.wstring());
+                })) {
+                std::printf("[FAIL] NavigateToHistoryIndex(0) failed\n");
+                return 1;
+            }
+            if (!histTab->CanGoForward() || histTab->HistoryIndex() != 0) {
+                std::printf("[FAIL] History index/CanGoForward mismatch after jumping to 0\n");
+                return 1;
+            }
+
+            const uint32_t c4 = histTab->NavigationCompleteCount();
+            if (!histTab->GoForward() ||
+                !PumpUntil(10000, [&]() {
+                    return histTab->NavigationCompleteCount() > c4 &&
+                           PathsEqualInsensitive(histTab->CurrentFileSystemPath(), childDir.wstring());
+                })) {
+                std::printf("[FAIL] GoForward() from history index 0 failed\n");
+                return 1;
+            }
+
+            // Return to parentDir and test CreateNewFolderInActiveTab twice
+            const uint32_t c5 = histTab->NavigationCompleteCount();
+            histTab->NavigateToPath(parentDir.wstring());
+            if (!PumpUntil(10000, [&]() {
+                    return histTab->NavigationCompleteCount() > c5 &&
+                           PathsEqualInsensitive(histTab->CurrentFileSystemPath(), parentDir.wstring());
+                })) {
+                std::printf("[FAIL] Returning to parentDir for New Folder test timed out\n");
+                return 1;
+            }
+            PumpMessagesFor(150);
+
+            if (!win.CreateNewFolderInActiveTab(&createdFolder1) ||
+                !win.CreateNewFolderInActiveTab(&createdFolder2)) {
+                std::printf("[FAIL] CreateNewFolderInActiveTab failed\n");
+                return 1;
+            }
+            if (!std::filesystem::exists(parentDir / L"新建文件夹", ec) ||
+                !std::filesystem::exists(parentDir / L"新建文件夹 (2)", ec)) {
+                std::printf("[FAIL] Created folders missing on disk\n");
+                return 1;
+            }
+            const bool selectedNew2 = PumpUntil(5000, [&]() {
+                return _wcsicmp(histTab->SelectedItemName().c_str(), L"新建文件夹 (2)") == 0;
+            });
+            if (!selectedNew2) {
+                std::printf("[FAIL] Newly created folder was not selected in view (selected='%ls')\n",
+                            histTab->SelectedItemName().c_str());
+                return 1;
+            }
+            std::printf("[PASS] Per-tab navigation history & CreateNewFolderInActiveTab verified\n");
         }
 
         win.Destroy();
         PumpMessagesFor(100);
+        if (!createdFolder1.empty()) RemoveDirectoryW(createdFolder1.c_str());
+        if (!createdFolder2.empty()) RemoveDirectoryW(createdFolder2.c_str());
     }
 
     // 5. Hibernation (max_live_tabs=3) + Session Persistence & Lazy Restore

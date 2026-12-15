@@ -12,8 +12,15 @@
 #include <functional>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace etab {
+
+struct TabHistoryItem {
+    UniquePidl pidl;
+    std::wstring title;
+    std::wstring path;
+};
 
 class TabSession final : public IExplorerSiteHost {
 public:
@@ -38,13 +45,22 @@ public:
     bool NavigateToPidl(PCIDLIST_ABSOLUTE pidl);
     bool NavigateToPath(std::wstring_view path);
     bool NavigateAndSelectFile(std::wstring_view filePath);
-    bool SelectFileInCurrentView(std::wstring_view filePath);
+    bool SelectFileInCurrentView(std::wstring_view filePath, bool beginEdit = false);
     bool GoBack();
     bool GoForward();
     bool GoUp();
     bool Refresh();
     void FocusView();
     bool TranslateAccelerator(MSG* pMsg);
+
+    bool CanGoBack() const noexcept;
+    bool CanGoForward() const noexcept;
+    const std::vector<TabHistoryItem>& History() const noexcept { return m_history; }
+    int HistoryIndex() const noexcept { return m_historyIndex; }
+    bool NavigateToHistoryIndex(size_t index);
+
+    bool CanCreateNewFolder() const;
+    bool CreateNewFolder(std::wstring* outCreatedPath = nullptr);
 
     void SetPinned(bool pinned) noexcept { m_pinned = pinned; }
     bool IsPinned() const noexcept { return m_pinned; }
@@ -76,9 +92,17 @@ public:
 private:
     static constexpr UINT_PTR kPendingSelectTimerId = 1;
 
+    enum class PendingHistoryOp {
+        Normal,
+        Back,
+        Forward,
+        Jump,
+    };
+
     void TryApplyPendingSelection();
     void ClearPendingSelection();
     void RefreshMetadataFromPidl(PCIDLIST_ABSOLUTE pidl);
+    bool NavigateToHistoryIndexWithOp(size_t index, PendingHistoryOp op);
     static void EnsureContainerClassRegistered(HINSTANCE hInst);
     static LRESULT CALLBACK ContainerWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
 
@@ -102,6 +126,12 @@ private:
     uint32_t m_navCompleteCount = 0;
     std::wstring m_pendingSelectFilePath;
     int m_pendingSelectRetries = 0;
+    bool m_pendingSelectEdit = false;
+
+    std::vector<TabHistoryItem> m_history;
+    int m_historyIndex = -1;
+    PendingHistoryOp m_pendingHistoryOp = PendingHistoryOp::Normal;
+    int m_pendingHistoryTarget = -1;
 };
 
 }  // namespace etab

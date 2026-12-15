@@ -64,6 +64,13 @@ LaunchArguments ParseLaunchArguments(PCWSTR /*cmdLine*/) {
     }
 
     LocalFree(argv);
+
+    if (!out.selectMode && !out.path.empty()) {
+        const DWORD attrs = GetFileAttributesW(out.path.c_str());
+        if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+            out.selectMode = true;
+        }
+    }
     return out;
 }
 

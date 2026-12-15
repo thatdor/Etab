@@ -17,6 +17,15 @@ namespace {
 
 constexpr wchar_t kBookmarkBarClassName[] = L"EtabBookmarkBar";
 constexpr int kBaseHeightDip = 30;
+constexpr int kPadLeftDip = 6;
+constexpr int kIconSizeDip = 16;
+constexpr int kIconTextGapDip = 5;
+constexpr int kBookmarkRightPadDip = 8;
+constexpr int kFolderRightMarginDip = 4;
+constexpr int kFolderArrowWidthDip = 10;
+constexpr int kFolderTextArrowGapDip = 5;
+constexpr int kFolderRightPadDip = kFolderTextArrowGapDip + kFolderArrowWidthDip + kFolderRightMarginDip;
+constexpr int kTextSafetyDip = 3;
 constexpr UINT kMsgIconReady = WM_APP + 22;
 
 constexpr UINT kCmdOpenNewTab = 1;
@@ -370,9 +379,11 @@ void BookmarkBar::RecomputeLayouts() {
             DrawTextW(hdc, label.c_str(), static_cast<int>(label.size()), &tr, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
             textW = tr.right - tr.left;
         }
-        const int extraArrow = (node.type == BookmarkNodeType::Folder) ? Scale(12) : 0;
+        const int leftChrome = Scale(kPadLeftDip + kIconSizeDip + kIconTextGapDip);
+        const int rightChrome =
+            (node.type == BookmarkNodeType::Folder) ? Scale(kFolderRightPadDip) : Scale(kBookmarkRightPadDip);
         const int minBtnW = std::min(Scale(44), maxBtnW);
-        const int btnW = std::clamp(Scale(28) + textW + extraArrow, minBtnW, maxBtnW);
+        const int btnW = std::clamp(leftChrome + textW + Scale(kTextSafetyDip) + rightChrome, minBtnW, maxBtnW);
         const bool isLast = (i + 1 == roots.size());
         const int limit = isLast ? rightLimitNoOverflow : rightLimitWithOverflow;
 
@@ -450,7 +461,7 @@ void BookmarkBar::Paint(HDC hdc) {
     DeleteObject(divPen);
 
     SetBkMode(memDc, TRANSPARENT);
-    const int iconSize = Scale(16);
+    const int iconSize = Scale(kIconSizeDip);
 
     if (m_model) {
         const auto& roots = m_model->Roots();
@@ -479,14 +490,15 @@ void BookmarkBar::Paint(HDC hdc) {
                 }
             }
 
-            int textLeft = lay.rect.left + Scale(6);
+            int textLeft = lay.rect.left + Scale(kPadLeftDip);
             if (icon) {
                 const int iy = lay.rect.top + ((lay.rect.bottom - lay.rect.top) - iconSize) / 2;
                 DrawIconEx(memDc, textLeft, iy, icon, iconSize, iconSize, 0, nullptr, DI_NORMAL);
-                textLeft += iconSize + Scale(5);
+                textLeft += iconSize + Scale(kIconTextGapDip);
             }
 
-            const int rightPad = (node.type == BookmarkNodeType::Folder) ? Scale(14) : Scale(6);
+            const int rightPad =
+                (node.type == BookmarkNodeType::Folder) ? Scale(kFolderRightPadDip) : Scale(kBookmarkRightPadDip);
             RECT tr{textLeft, lay.rect.top, lay.rect.right - rightPad, lay.rect.bottom};
             SetTextColor(memDc, RGB(60, 64, 67));
             const std::wstring& label = node.title.empty() ? node.path : node.title;
@@ -519,9 +531,29 @@ void BookmarkBar::Paint(HDC hdc) {
             }
 
             if (node.type == BookmarkNodeType::Folder) {
-                RECT ar{lay.rect.right - Scale(13), lay.rect.top, lay.rect.right - Scale(3), lay.rect.bottom};
-                SetTextColor(memDc, RGB(95, 99, 104));
-                DrawTextW(memDc, L"\u25BE", 1, &ar, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+                RECT ar{
+                    lay.rect.right - Scale(kFolderRightMarginDip + kFolderArrowWidthDip),
+                    lay.rect.top,
+                    lay.rect.right - Scale(kFolderRightMarginDip),
+                    lay.rect.bottom};
+                const int cx = (ar.left + ar.right) / 2;
+                const int cy = (ar.top + ar.bottom) / 2;
+                const int hw = std::max(2, Scale(3));
+                const int hh = std::max(1, Scale(2));
+                const POINT tri[3] = {
+                    {cx - hw, cy - hh + 1},
+                    {cx + hw, cy - hh + 1},
+                    {cx, cy + hh},
+                };
+                HBRUSH triBrush = CreateSolidBrush(RGB(95, 99, 104));
+                HPEN triPen = CreatePen(PS_SOLID, 1, RGB(95, 99, 104));
+                HGDIOBJ prevTriBr = SelectObject(memDc, triBrush);
+                HGDIOBJ prevTriPen = SelectObject(memDc, triPen);
+                Polygon(memDc, tri, 3);
+                SelectObject(memDc, prevTriPen);
+                SelectObject(memDc, prevTriBr);
+                DeleteObject(triPen);
+                DeleteObject(triBrush);
             }
         }
     }

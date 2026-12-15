@@ -11,8 +11,17 @@ namespace {
 
 constexpr wchar_t kNavBarClassName[] = L"EtabNavBar";
 constexpr int kBaseHeightDip = 36;
-constexpr wchar_t const* kNavGlyphs[] = {L"\u2190", L"\u2192", L"\u2191", L"\u21BB"};
 constexpr UINT_PTR kEditSubclassId = 1;
+
+constexpr wchar_t kGlyphBack[] = L"\uE72B";
+constexpr wchar_t kGlyphForward[] = L"\uE72A";
+constexpr wchar_t kGlyphRecent[] = L"\uE70D";
+constexpr wchar_t kGlyphUp[] = L"\uE74A";
+constexpr wchar_t kGlyphRefresh[] = L"\uE72C";
+constexpr wchar_t kGlyphNewFolder[] = L"\uE8F4";
+constexpr wchar_t kGlyphStarOutline[] = L"\uE734";
+constexpr wchar_t kGlyphStarSolid[] = L"\uE735";
+constexpr wchar_t kGlyphMore[] = L"\uE712";
 
 }  // namespace
 
@@ -20,9 +29,13 @@ NavBar::~NavBar() {
     if (m_editHwnd && IsWindow(m_editHwnd)) {
         RemoveWindowSubclass(m_editHwnd, &NavBar::EditSubclassProc, kEditSubclassId);
     }
+    if (m_tooltipHwnd && IsWindow(m_tooltipHwnd)) {
+        DestroyWindow(m_tooltipHwnd);
+    }
     if (m_hwnd && IsWindow(m_hwnd)) {
         DestroyWindow(m_hwnd);
     }
+    m_tooltipHwnd = nullptr;
     m_hwnd = nullptr;
     m_editHwnd = nullptr;
 }
@@ -150,6 +163,29 @@ bool NavBar::Create(HWND parentHwnd, UINT dpi, NavBarCallbacks callbacks) {
 
     SetWindowSubclass(m_editHwnd, &NavBar::EditSubclassProc, kEditSubclassId, reinterpret_cast<DWORD_PTR>(this));
 
+    m_tooltipHwnd = CreateWindowExW(
+        WS_EX_TOPMOST,
+        TOOLTIPS_CLASSW,
+        nullptr,
+        WS_POPUP | TTS_NOPREFIX | TTS_ALWAYSTIP,
+        CW_USEDEFAULT,
+        CW_USEDEFAULT,
+        CW_USEDEFAULT,
+        CW_USEDEFAULT,
+        m_hwnd,
+        nullptr,
+        hInst,
+        nullptr);
+    if (m_tooltipHwnd) {
+        TOOLINFOW ti{};
+        ti.cbSize = sizeof(ti);
+        ti.uFlags = TTF_SUBCLASS | TTF_IDISHWND;
+        ti.hwnd = m_hwnd;
+        ti.uId = reinterpret_cast<UINT_PTR>(m_hwnd);
+        ti.lpszText = const_cast<LPWSTR>(L"");
+        SendMessageW(m_tooltipHwnd, TTM_ADDTOOLW, 0, reinterpret_cast<LPARAM>(&ti));
+    }
+
     RebuildFont();
     LayoutControls();
     return true;
@@ -163,6 +199,23 @@ void NavBar::RebuildFont() {
     lf.lfQuality = CLEARTYPE_QUALITY;
     wcscpy_s(lf.lfFaceName, L"Segoe UI");
     m_font.reset(CreateFontIndirectW(&lf));
+
+    LOGFONTW iconLf{};
+    iconLf.lfHeight = -MulDiv(11, static_cast<int>(m_dpi), 72);
+    iconLf.lfWeight = FW_NORMAL;
+    iconLf.lfCharSet = DEFAULT_CHARSET;
+    iconLf.lfQuality = CLEARTYPE_QUALITY;
+    wcscpy_s(iconLf.lfFaceName, L"Segoe MDL2 Assets");
+    m_iconFont.reset(CreateFontIndirectW(&iconLf));
+
+    LOGFONTW smallIconLf{};
+    smallIconLf.lfHeight = -MulDiv(7, static_cast<int>(m_dpi), 72);
+    smallIconLf.lfWeight = FW_NORMAL;
+    smallIconLf.lfCharSet = DEFAULT_CHARSET;
+    smallIconLf.lfQuality = CLEARTYPE_QUALITY;
+    wcscpy_s(smallIconLf.lfFaceName, L"Segoe MDL2 Assets");
+    m_smallIconFont.reset(CreateFontIndirectW(&smallIconLf));
+
     if (m_editHwnd && m_font) {
         SendMessageW(m_editHwnd, WM_SETFONT, reinterpret_cast<WPARAM>(m_font.get()), TRUE);
     }
@@ -199,19 +252,35 @@ void NavBar::LayoutControls() {
     const int padX = Scale(6);
     const int btnSize = Scale(26);
     const int btnGap = Scale(2);
-    const int btnTop = std::max(0, (clientH - btnSize) / 2);
+    const int recentW = Scale(16);
+    const int btnTop = std::max<int>(0, (clientH - btnSize) / 2);
 
     int curX = padX;
-    for (int i = 0; i < 4; ++i) {
-        m_buttonRects[static_cast<size_t>(i)] = RECT{curX, btnTop, curX + btnSize, btnTop + btnSize};
-        curX += btnSize + btnGap;
-    }
+    m_buttonRects[static_cast<size_t>(ButtonId::Back)] = RECT{curX, btnTop, curX + btnSize, btnTop + btnSize};
+    curX += btnSize + btnGap;
 
-    curX += Scale(6);
+    m_buttonRects[static_cast<size_t>(ButtonId::Forward)] = RECT{curX, btnTop, curX + btnSize, btnTop + btnSize};
+    curX += btnSize + Scale(1);
+
+    m_buttonRects[static_cast<size_t>(ButtonId::Recent)] = RECT{curX, btnTop, curX + recentW, btnTop + btnSize};
+    curX += recentW + Scale(4);
+
+    m_buttonRects[static_cast<size_t>(ButtonId::Up)] = RECT{curX, btnTop, curX + btnSize, btnTop + btnSize};
+    curX += btnSize + btnGap;
+
+    m_buttonRects[static_cast<size_t>(ButtonId::Refresh)] = RECT{curX, btnTop, curX + btnSize, btnTop + btnSize};
+    curX += btnSize + Scale(4);
+
+    m_dividerX = curX;
+    curX += Scale(5);
+
+    m_buttonRects[static_cast<size_t>(ButtonId::NewFolder)] = RECT{curX, btnTop, curX + btnSize, btnTop + btnSize};
+    curX += btnSize + Scale(6);
+
     const int menuBtnSize = Scale(26);
     const int menuGap = Scale(4);
     m_buttonRects[static_cast<size_t>(ButtonId::Menu)] = RECT{
-        std::max(curX, clientW - padX - menuBtnSize),
+        std::max<int>(curX, clientW - padX - menuBtnSize),
         btnTop,
         clientW - padX,
         btnTop + btnSize};
@@ -223,7 +292,7 @@ void NavBar::LayoutControls() {
 
     const int starSize = Scale(24);
     m_buttonRects[static_cast<size_t>(ButtonId::Star)] = RECT{
-        std::max(m_addressBoxRect.left, m_addressBoxRect.right - starSize - Scale(2)),
+        std::max<int>(m_addressBoxRect.left, m_addressBoxRect.right - starSize - Scale(2)),
         btnTop + Scale(1),
         m_addressBoxRect.right - Scale(2),
         btnTop + btnSize - Scale(1)};
@@ -436,6 +505,86 @@ void NavBar::SetBookmarked(bool bookmarked) {
     }
 }
 
+void NavBar::SetNavigationState(bool canBack, bool canForward, bool hasRecent, bool canCreateFolder) {
+    if (m_canBack == canBack &&
+        m_canForward == canForward &&
+        m_hasRecent == hasRecent &&
+        m_canCreateFolder == canCreateFolder) {
+        return;
+    }
+    m_canBack = canBack;
+    m_canForward = canForward;
+    m_hasRecent = hasRecent;
+    m_canCreateFolder = canCreateFolder;
+    if (m_hwnd && IsWindow(m_hwnd)) {
+        InvalidateRect(m_hwnd, nullptr, FALSE);
+    }
+}
+
+bool NavBar::IsButtonEnabled(ButtonId id) const noexcept {
+    switch (id) {
+    case ButtonId::Back:
+        return m_canBack;
+    case ButtonId::Forward:
+        return m_canForward;
+    case ButtonId::Recent:
+        return m_hasRecent;
+    case ButtonId::NewFolder:
+        return m_canCreateFolder;
+    default:
+        return true;
+    }
+}
+
+void NavBar::UpdateTooltip(int hoverBtn) {
+    if (!m_tooltipHwnd || !m_hwnd) {
+        return;
+    }
+    std::wstring tip;
+    if (hoverBtn >= 0 && hoverBtn < static_cast<int>(ButtonId::Count)) {
+        switch (static_cast<ButtonId>(hoverBtn)) {
+        case ButtonId::Back:
+            tip = L"后退 (Alt+左箭头)";
+            break;
+        case ButtonId::Forward:
+            tip = L"前进 (Alt+右箭头)";
+            break;
+        case ButtonId::Recent:
+            tip = L"最近访问的位置";
+            break;
+        case ButtonId::Up:
+            tip = L"向上 (Alt+上箭头)";
+            break;
+        case ButtonId::Refresh:
+            tip = L"刷新 (F5)";
+            break;
+        case ButtonId::NewFolder:
+            tip = L"新建文件夹 (Ctrl+Shift+N)";
+            break;
+        case ButtonId::Star:
+            tip = L"收藏当前文件夹";
+            break;
+        case ButtonId::Menu:
+            tip = L"菜单与设置";
+            break;
+        default:
+            break;
+        }
+    }
+
+    if (tip == m_lastTooltipText) {
+        return;
+    }
+    m_lastTooltipText = std::move(tip);
+
+    TOOLINFOW ti{};
+    ti.cbSize = sizeof(ti);
+    ti.hwnd = m_hwnd;
+    ti.uId = reinterpret_cast<UINT_PTR>(m_hwnd);
+    ti.lpszText = const_cast<LPWSTR>(m_lastTooltipText.c_str());
+    SendMessageW(m_tooltipHwnd, TTM_UPDATETIPTEXTW, 0, reinterpret_cast<LPARAM>(&ti));
+}
+
 void NavBar::EnterEditMode() {
     if (!m_editHwnd || !IsWindow(m_editHwnd)) {
         return;
@@ -594,15 +743,48 @@ void NavBar::Paint(HDC hdc) {
     DeleteObject(divPen);
 
     SetBkMode(memDc, TRANSPARENT);
-    for (int i = 0; i < 4; ++i) {
-        RECT br = m_buttonRects[static_cast<size_t>(i)];
-        if (i == m_hoverButton) {
-            HBRUSH hoverBrush = CreateSolidBrush(RGB(232, 234, 237));
+    const COLORREF kEnabledIconColor = RGB(45, 48, 52);
+    const COLORREF kDisabledIconColor = RGB(185, 189, 194);
+
+    auto drawIconButton = [&](ButtonId id, const wchar_t* glyph, HFONT font, COLORREF enabledColor) {
+        const size_t idx = static_cast<size_t>(id);
+        RECT br = m_buttonRects[idx];
+        const bool enabled = IsButtonEnabled(id);
+        if (enabled && m_hoverButton == static_cast<int>(id)) {
+            HBRUSH hoverBrush = CreateSolidBrush(RGB(229, 234, 240));
             FillRect(memDc, &br, hoverBrush);
             DeleteObject(hoverBrush);
         }
-        SetTextColor(memDc, RGB(60, 64, 67));
-        DrawTextW(memDc, kNavGlyphs[i], -1, &br, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        if (font) {
+            SelectObject(memDc, font);
+        }
+        SetTextColor(memDc, enabled ? enabledColor : kDisabledIconColor);
+        DrawTextW(memDc, glyph, -1, &br, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    };
+
+    HFONT mainIconFont = m_iconFont ? m_iconFont.get() : m_font.get();
+    HFONT smallIconFont = m_smallIconFont ? m_smallIconFont.get() : mainIconFont;
+
+    drawIconButton(ButtonId::Back, kGlyphBack, mainIconFont, kEnabledIconColor);
+    drawIconButton(ButtonId::Forward, kGlyphForward, mainIconFont, kEnabledIconColor);
+    drawIconButton(ButtonId::Recent, kGlyphRecent, smallIconFont, kEnabledIconColor);
+    drawIconButton(ButtonId::Up, kGlyphUp, mainIconFont, kEnabledIconColor);
+    drawIconButton(ButtonId::Refresh, kGlyphRefresh, mainIconFont, kEnabledIconColor);
+
+    if (m_dividerX > 0) {
+        const RECT& refRc = m_buttonRects[static_cast<size_t>(ButtonId::Refresh)];
+        HPEN sepPen = CreatePen(PS_SOLID, 1, RGB(218, 220, 224));
+        HGDIOBJ prevSepPen = SelectObject(memDc, sepPen);
+        MoveToEx(memDc, m_dividerX, refRc.top + Scale(4), nullptr);
+        LineTo(memDc, m_dividerX, refRc.bottom - Scale(4));
+        SelectObject(memDc, prevSepPen);
+        DeleteObject(sepPen);
+    }
+
+    drawIconButton(ButtonId::NewFolder, kGlyphNewFolder, mainIconFont, kEnabledIconColor);
+
+    if (m_font) {
+        SelectObject(memDc, m_font.get());
     }
 
     const COLORREF boxFill = m_editMode ? RGB(255, 255, 255) : RGB(241, 243, 244);
@@ -664,23 +846,19 @@ void NavBar::Paint(HDC hdc) {
         FillRect(memDc, &starRc, starHover);
         DeleteObject(starHover);
     }
+    if (mainIconFont) {
+        SelectObject(memDc, mainIconFont);
+    }
     SetTextColor(memDc, m_bookmarked ? RGB(244, 180, 0) : RGB(95, 99, 104));
     DrawTextW(
         memDc,
-        m_bookmarked ? L"\u2605" : L"\u2606",
+        m_bookmarked ? kGlyphStarSolid : kGlyphStarOutline,
         1,
         &starRc,
         DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 
-    // Settings menu button ('⋮')
-    RECT menuRc = m_buttonRects[static_cast<size_t>(ButtonId::Menu)];
-    if (m_hoverButton == static_cast<int>(ButtonId::Menu)) {
-        HBRUSH menuHover = CreateSolidBrush(RGB(232, 234, 237));
-        FillRect(memDc, &menuRc, menuHover);
-        DeleteObject(menuHover);
-    }
-    SetTextColor(memDc, RGB(60, 64, 67));
-    DrawTextW(memDc, L"\u22EE", 1, &menuRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    // Settings menu button
+    drawIconButton(ButtonId::Menu, kGlyphMore, mainIconFont, kEnabledIconColor);
 
     BitBlt(hdc, 0, 0, w, h, memDc, 0, 0, SRCCOPY);
 
@@ -723,6 +901,7 @@ LRESULT NavBar::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
         const int hitSeg = (hitBtn < 0) ? HitTestSegment(pt) : -1;
         const bool hitOv = (!m_editMode && hitBtn < 0 && hitSeg < 0 && m_hasOverflowSegments &&
                             PtInRect(&m_overflowSegRect, pt));
+        UpdateTooltip(hitBtn);
         if (hitBtn != m_hoverButton || hitSeg != m_hoverSegment || hitOv != m_hoverOverflowSeg) {
             m_hoverButton = hitBtn;
             m_hoverSegment = hitSeg;
@@ -734,6 +913,7 @@ LRESULT NavBar::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
 
     case WM_MOUSELEAVE:
         m_trackingMouse = false;
+        UpdateTooltip(-1);
         if (m_hoverButton != -1 || m_hoverSegment != -1 || m_hoverOverflowSeg) {
             m_hoverButton = -1;
             m_hoverSegment = -1;
@@ -745,36 +925,56 @@ LRESULT NavBar::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
     case WM_LBUTTONDOWN: {
         POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
         const int hitBtn = HitTestButton(pt);
-        switch (static_cast<ButtonId>(hitBtn)) {
-        case ButtonId::Back:
-            ExitEditMode(false);
-            if (m_callbacks.onBack) m_callbacks.onBack();
-            return 0;
-        case ButtonId::Forward:
-            ExitEditMode(false);
-            if (m_callbacks.onForward) m_callbacks.onForward();
-            return 0;
-        case ButtonId::Up:
-            ExitEditMode(false);
-            if (m_callbacks.onUp) m_callbacks.onUp();
-            return 0;
-        case ButtonId::Refresh:
-            ExitEditMode(false);
-            if (m_callbacks.onRefresh) m_callbacks.onRefresh();
-            return 0;
-        case ButtonId::Star:
-            if (m_callbacks.onToggleBookmark) m_callbacks.onToggleBookmark();
-            return 0;
-        case ButtonId::Menu:
-            if (m_callbacks.onOpenMenu) {
-                const RECT& mr = m_buttonRects[static_cast<size_t>(ButtonId::Menu)];
-                POINT screenPt{mr.right, mr.bottom + 2};
-                ClientToScreen(m_hwnd, &screenPt);
-                m_callbacks.onOpenMenu(screenPt);
+        if (hitBtn >= 0) {
+            const auto btnId = static_cast<ButtonId>(hitBtn);
+            if (!IsButtonEnabled(btnId)) {
+                return 0;
             }
-            return 0;
-        default:
-            break;
+            switch (btnId) {
+            case ButtonId::Back:
+                ExitEditMode(false);
+                if (m_callbacks.onBack) m_callbacks.onBack();
+                return 0;
+            case ButtonId::Forward:
+                ExitEditMode(false);
+                if (m_callbacks.onForward) m_callbacks.onForward();
+                return 0;
+            case ButtonId::Recent:
+                ExitEditMode(false);
+                if (m_callbacks.onShowRecentLocations) {
+                    const RECT& rr = m_buttonRects[static_cast<size_t>(ButtonId::Back)];
+                    const RECT& recentRc = m_buttonRects[static_cast<size_t>(ButtonId::Recent)];
+                    POINT screenPt{rr.left, recentRc.bottom + 2};
+                    ClientToScreen(m_hwnd, &screenPt);
+                    m_callbacks.onShowRecentLocations(screenPt);
+                }
+                return 0;
+            case ButtonId::Up:
+                ExitEditMode(false);
+                if (m_callbacks.onUp) m_callbacks.onUp();
+                return 0;
+            case ButtonId::Refresh:
+                ExitEditMode(false);
+                if (m_callbacks.onRefresh) m_callbacks.onRefresh();
+                return 0;
+            case ButtonId::NewFolder:
+                ExitEditMode(false);
+                if (m_callbacks.onNewFolder) m_callbacks.onNewFolder();
+                return 0;
+            case ButtonId::Star:
+                if (m_callbacks.onToggleBookmark) m_callbacks.onToggleBookmark();
+                return 0;
+            case ButtonId::Menu:
+                if (m_callbacks.onOpenMenu) {
+                    const RECT& mr = m_buttonRects[static_cast<size_t>(ButtonId::Menu)];
+                    POINT screenPt{mr.right, mr.bottom + 2};
+                    ClientToScreen(m_hwnd, &screenPt);
+                    m_callbacks.onOpenMenu(screenPt);
+                }
+                return 0;
+            default:
+                break;
+            }
         }
 
         if (!m_editMode && PtInRect(&m_addressBoxRect, pt)) {

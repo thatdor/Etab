@@ -1,5 +1,7 @@
 #include "shell/TabSession.h"
 
+#include <shlobj.h>
+
 #include <algorithm>
 #include <cwctype>
 #include <filesystem>
@@ -36,6 +38,14 @@ TabSession::TabSession(uint64_t id,
         m_currentPidl = GetKnownFolderPidl(FOLDERID_ComputerFolder);
     }
     RefreshMetadataFromPidl(m_currentPidl.get());
+    if (m_currentPidl) {
+        m_history.push_back(TabHistoryItem{
+            .pidl = ClonePidl(m_currentPidl.get()),
+            .title = m_title,
+            .path = m_addressPath,
+        });
+        m_historyIndex = 0;
+    }
 }
 
 TabSession::~TabSession() {
@@ -282,7 +292,7 @@ bool TabSession::NavigateAndSelectFile(std::wstring_view filePath) {
     return true;
 }
 
-bool TabSession::SelectFileInCurrentView(std::wstring_view filePath) {
+bool TabSession::SelectFileInCurrentView(std::wstring_view filePath, bool beginEdit) {
     if (!m_browser || filePath.empty()) {
         return false;
     }
@@ -300,17 +310,118 @@ bool TabSession::SelectFileInCurrentView(std::wstring_view filePath) {
         return false;
     }
 
+    DWORD flags = SVSI_SELECT | SVSI_DESELECTOTHERS | SVSI_ENSUREVISIBLE | SVSI_FOCUSED;
+    if (beginEdit) {
+        FocusView();
+        flags |= SVSI_EDIT;
+    }
+
     const HRESULT hr = folderView->SelectAndPositionItems(
         1,
         &childPidl,
         nullptr,
-        SVSI_SELECT | SVSI_DESELECTOTHERS | SVSI_ENSUREVISIBLE | SVSI_FOCUSED);
+        flags);
     return SUCCEEDED(hr);
+}
+
+bool TabSession::CanGoBack() const noexcept {
+    return m_historyIndex > 0 && static_cast<size_t>(m_historyIndex) < m_history.size();
+}
+
+bool TabSession::CanGoForward() const noexcept {
+    return m_historyIndex >= 0 && static_cast<size_t>(m_historyIndex + 1) < m_history.size();
+}
+
+bool TabSession::NavigateToHistoryIndexWithOp(size_t index, PendingHistoryOp op) {
+    if (index >= m_history.size() || static_cast<int>(index) == m_historyIndex) {
+        return false;
+    }
+    if (!m_history[index].pidl) {
+        return false;
+    }
+    ClearPendingSelection();
+    if (!m_initialized) {
+        m_historyIndex = static_cast<int>(index);
+        m_currentPidl = ClonePidl(m_history[index].pidl.get());
+        RefreshMetadataFromPidl(m_currentPidl.get());
+        m_history[index].title = m_title;
+        m_history[index].path = m_addressPath;
+        if (m_onStateChanged) {
+            m_onStateChanged(*this);
+        }
+        return true;
+    }
+
+    m_pendingHistoryOp = op;
+    m_pendingHistoryTarget = static_cast<int>(index);
+    if (FAILED(m_browser->BrowseToIDList(m_history[index].pidl.get(), SBSP_ABSOLUTE))) {
+        m_pendingHistoryOp = PendingHistoryOp::Normal;
+        m_pendingHistoryTarget = -1;
+        return false;
+    }
+    return true;
+}
+
+bool TabSession::NavigateToHistoryIndex(size_t index) {
+    return NavigateToHistoryIndexWithOp(index, PendingHistoryOp::Jump);
+}
+
+bool TabSession::CanCreateNewFolder() const {
+    const std::wstring fs = CurrentFileSystemPath();
+    if (fs.empty()) {
+        return false;
+    }
+    const DWORD attrs = GetFileAttributesW(fs.c_str());
+    return attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0;
+}
+
+bool TabSession::CreateNewFolder(std::wstring* outCreatedPath) {
+    if (!CanCreateNewFolder()) {
+        return false;
+    }
+
+    const std::filesystem::path dir(CurrentFileSystemPath());
+    std::error_code ec;
+    std::filesystem::path candidate = dir / L"新建文件夹";
+    if (std::filesystem::exists(candidate, ec)) {
+        bool found = false;
+        for (int n = 2; n <= 999; ++n) {
+            candidate = dir / (L"新建文件夹 (" + std::to_wstring(n) + L")");
+            ec.clear();
+            if (!std::filesystem::exists(candidate, ec)) {
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            return false;
+        }
+    }
+
+    if (!CreateDirectoryW(candidate.c_str(), nullptr)) {
+        return false;
+    }
+
+    SHChangeNotify(SHCNE_MKDIR, SHCNF_PATHW | SHCNF_FLUSHNOWAIT, candidate.c_str(), nullptr);
+    if (outCreatedPath) {
+        *outCreatedPath = candidate.wstring();
+    }
+
+    ClearPendingSelection();
+    m_pendingSelectFilePath = candidate.wstring();
+    m_pendingSelectRetries = 0;
+    m_pendingSelectEdit = true;
+    FocusView();
+    TryApplyPendingSelection();
+    return true;
 }
 
 bool TabSession::GoBack() {
     if (!m_browser) {
         return false;
+    }
+    if (CanGoBack()) {
+        return NavigateToHistoryIndexWithOp(static_cast<size_t>(m_historyIndex - 1), PendingHistoryOp::Back);
     }
     return SUCCEEDED(m_browser->BrowseToIDList(nullptr, SBSP_NAVIGATEBACK));
 }
@@ -319,7 +430,10 @@ bool TabSession::GoForward() {
     if (!m_browser) {
         return false;
     }
-    return SUCCEEDED(m_browser->BrowseToIDList(nullptr, SBSP_NAVIGATEFORWARD));
+    if (CanGoForward()) {
+        return NavigateToHistoryIndexWithOp(static_cast<size_t>(m_historyIndex + 1), PendingHistoryOp::Forward);
+    }
+    return false;
 }
 
 bool TabSession::GoUp() {
@@ -396,6 +510,39 @@ void TabSession::OnNavigationComplete(PCIDLIST_ABSOLUTE pidl) {
             RefreshMetadataFromPidl(m_currentPidl.get());
         }
     }
+
+    if (m_pendingHistoryOp != PendingHistoryOp::Normal &&
+        m_pendingHistoryTarget >= 0 &&
+        static_cast<size_t>(m_pendingHistoryTarget) < m_history.size()) {
+        m_historyIndex = m_pendingHistoryTarget;
+        m_history[static_cast<size_t>(m_historyIndex)].title = m_title;
+        m_history[static_cast<size_t>(m_historyIndex)].path = m_addressPath;
+    } else if (m_currentPidl) {
+        if (m_historyIndex >= 0 &&
+            static_cast<size_t>(m_historyIndex) < m_history.size() &&
+            m_history[static_cast<size_t>(m_historyIndex)].pidl &&
+            ILIsEqual(m_history[static_cast<size_t>(m_historyIndex)].pidl.get(), m_currentPidl.get())) {
+            m_history[static_cast<size_t>(m_historyIndex)].title = m_title;
+            m_history[static_cast<size_t>(m_historyIndex)].path = m_addressPath;
+        } else {
+            if (m_historyIndex >= 0 && static_cast<size_t>(m_historyIndex + 1) < m_history.size()) {
+                m_history.resize(static_cast<size_t>(m_historyIndex) + 1);
+            }
+            m_history.push_back(TabHistoryItem{
+                .pidl = ClonePidl(m_currentPidl.get()),
+                .title = m_title,
+                .path = m_addressPath,
+            });
+            constexpr size_t kMaxTabHistory = 50;
+            while (m_history.size() > kMaxTabHistory) {
+                m_history.erase(m_history.begin());
+            }
+            m_historyIndex = static_cast<int>(m_history.size()) - 1;
+        }
+    }
+    m_pendingHistoryOp = PendingHistoryOp::Normal;
+    m_pendingHistoryTarget = -1;
+
     ++m_navCompleteCount;
     if (!m_pendingSelectFilePath.empty()) {
         TryApplyPendingSelection();
@@ -406,6 +553,8 @@ void TabSession::OnNavigationComplete(PCIDLIST_ABSOLUTE pidl) {
 }
 
 void TabSession::OnNavigationFailed(PCIDLIST_ABSOLUTE /*pidl*/) {
+    m_pendingHistoryOp = PendingHistoryOp::Normal;
+    m_pendingHistoryTarget = -1;
     ClearPendingSelection();
     if (m_onStateChanged) {
         m_onStateChanged(*this);
@@ -418,6 +567,7 @@ void TabSession::ClearPendingSelection() {
     }
     m_pendingSelectFilePath.clear();
     m_pendingSelectRetries = 0;
+    m_pendingSelectEdit = false;
 }
 
 void TabSession::TryApplyPendingSelection() {
@@ -428,7 +578,7 @@ void TabSession::TryApplyPendingSelection() {
 
     const std::wstring targetName =
         std::filesystem::path(m_pendingSelectFilePath).filename().wstring();
-    SelectFileInCurrentView(m_pendingSelectFilePath);
+    SelectFileInCurrentView(m_pendingSelectFilePath, m_pendingSelectEdit);
 
     const std::wstring selected = SelectedItemName();
     if (!selected.empty() && _wcsicmp(selected.c_str(), targetName.c_str()) == 0) {

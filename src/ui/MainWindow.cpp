@@ -77,6 +77,29 @@ std::wstring ToLowerTrimmed(std::wstring_view sv) {
     return s;
 }
 
+std::wstring NormalizePathKey(std::wstring_view sv) {
+    std::wstring s(sv);
+    for (auto& ch : s) {
+        ch = static_cast<wchar_t>(std::towlower(ch));
+    }
+    while (s.size() > 3 && s.back() == L'\\') {
+        s.pop_back();
+    }
+    return s;
+}
+
+std::wstring EscapeMenuLabel(const std::wstring& text) {
+    std::wstring out;
+    out.reserve(text.size() + 4);
+    for (wchar_t ch : text) {
+        if (ch == L'&') {
+            out.push_back(L'&');
+        }
+        out.push_back(ch);
+    }
+    return out;
+}
+
 }  // namespace
 
 MainWindow::MainWindow(AppConfig config, std::filesystem::path dataDir)
@@ -211,12 +234,14 @@ bool MainWindow::Create(int nCmdShow, bool enableSingleInstancePipe) {
             .onForward = [this]() {
                 if (auto* t = ActiveTab()) t->GoForward();
             },
+            .onShowRecentLocations = [this](POINT screenPt) { ShowRecentLocationsMenu(screenPt); },
             .onUp = [this]() {
                 if (auto* t = ActiveTab()) t->GoUp();
             },
             .onRefresh = [this]() {
                 if (auto* t = ActiveTab()) t->Refresh();
             },
+            .onNewFolder = [this]() { CreateNewFolderInActiveTab(); },
             .onToggleBookmark = [this]() { ToggleCurrentFolderBookmark(); },
             .onOpenMenu = [this](POINT screenPt) { ShowSettingsMenu(screenPt); },
             .onNavigatePath = [this](std::wstring_view path) {
@@ -690,6 +715,136 @@ void MainWindow::ToggleCurrentFolderBookmark() {
     m_bookmarkBar.Refresh();
     SaveBookmarksNow();
     SyncUiWithActiveTab();
+}
+
+bool MainWindow::CreateNewFolderInActiveTab(std::wstring* outCreatedPath) {
+    TabSession* active = ActiveTab();
+    if (!active) {
+        return false;
+    }
+    return active->CreateNewFolder(outCreatedPath);
+}
+
+void MainWindow::RecordRecentLocation(const std::wstring& title, const std::wstring& path) {
+    if (path.empty()) {
+        return;
+    }
+    const std::wstring key = NormalizePathKey(path);
+    for (auto it = m_recentLocations.begin(); it != m_recentLocations.end(); ++it) {
+        if (NormalizePathKey(it->path) == key) {
+            m_recentLocations.erase(it);
+            break;
+        }
+    }
+    m_recentLocations.push_front(RecentLocation{
+        .title = title.empty() ? path : title,
+        .path = path,
+    });
+    constexpr size_t kMaxRecentLocations = 15;
+    while (m_recentLocations.size() > kMaxRecentLocations) {
+        m_recentLocations.pop_back();
+    }
+}
+
+void MainWindow::ShowRecentLocationsMenu(POINT screenPt) {
+    TabSession* active = ActiveTab();
+    if (!active) {
+        return;
+    }
+
+    const auto& hist = active->History();
+    HMENU menu = CreatePopupMenu();
+    if (!menu) {
+        return;
+    }
+
+    constexpr UINT kHistCmdBase = 1000;
+    constexpr UINT kRecentCmdBase = 2000;
+
+    if (!hist.empty()) {
+        for (size_t idx = hist.size(); idx-- > 0;) {
+            const auto& item = hist[idx];
+            const std::wstring baseTitle = item.title.empty() ? item.path : item.title;
+            size_t dupCount = 0;
+            for (const auto& other : hist) {
+                const std::wstring otherTitle = other.title.empty() ? other.path : other.title;
+                if (_wcsicmp(baseTitle.c_str(), otherTitle.c_str()) == 0) {
+                    ++dupCount;
+                }
+            }
+            std::wstring label = (dupCount > 1 && !item.path.empty())
+                                     ? (baseTitle + L" (" + item.path + L")")
+                                     : baseTitle;
+            AppendMenuW(menu, MF_STRING, kHistCmdBase + static_cast<UINT>(idx), EscapeMenuLabel(label).c_str());
+        }
+        const int curIdx = active->HistoryIndex();
+        if (curIdx >= 0 && static_cast<size_t>(curIdx) < hist.size()) {
+            CheckMenuRadioItem(
+                menu,
+                kHistCmdBase,
+                kHistCmdBase + static_cast<UINT>(hist.size()) - 1,
+                kHistCmdBase + static_cast<UINT>(curIdx),
+                MF_BYCOMMAND);
+        }
+    }
+
+    std::vector<std::wstring> extraPaths;
+    for (const auto& recent : m_recentLocations) {
+        const std::wstring rKey = NormalizePathKey(recent.path);
+        bool inHist = false;
+        for (const auto& h : hist) {
+            if (!h.path.empty() && NormalizePathKey(h.path) == rKey) {
+                inHist = true;
+                break;
+            }
+        }
+        if (inHist) {
+            continue;
+        }
+        if (extraPaths.empty()) {
+            if (!hist.empty()) {
+                AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+            }
+            AppendMenuW(menu, MF_STRING | MF_GRAYED | MF_DISABLED, 0, L"最近访问的其他位置");
+        }
+        const UINT cmdId = kRecentCmdBase + static_cast<UINT>(extraPaths.size());
+        extraPaths.push_back(recent.path);
+        std::wstring label = recent.title.empty() ? recent.path : recent.title;
+        if (!recent.path.empty() && _wcsicmp(label.c_str(), recent.path.c_str()) != 0) {
+            label += L" (" + recent.path + L")";
+        }
+        AppendMenuW(menu, MF_STRING, cmdId, EscapeMenuLabel(label).c_str());
+        if (extraPaths.size() >= 10) {
+            break;
+        }
+    }
+
+    if (GetMenuItemCount(menu) == 0) {
+        DestroyMenu(menu);
+        return;
+    }
+
+    const UINT cmd = TrackPopupMenu(
+        menu,
+        TPM_RETURNCMD | TPM_NONOTIFY | TPM_LEFTBUTTON,
+        screenPt.x,
+        screenPt.y,
+        0,
+        m_hwnd,
+        nullptr);
+    DestroyMenu(menu);
+
+    if (cmd >= kHistCmdBase && cmd < kHistCmdBase + static_cast<UINT>(hist.size())) {
+        const size_t targetIdx = static_cast<size_t>(cmd - kHistCmdBase);
+        if (active->NavigateToHistoryIndex(targetIdx)) {
+            active->FocusView();
+        }
+    } else if (cmd >= kRecentCmdBase && cmd < kRecentCmdBase + static_cast<UINT>(extraPaths.size())) {
+        const std::wstring& targetPath = extraPaths[cmd - kRecentCmdBase];
+        if (active->NavigateToPath(targetPath)) {
+            active->FocusView();
+        }
+    }
 }
 
 void MainWindow::EnforceMaxLiveTabs() {
@@ -1327,6 +1482,11 @@ std::string MainWindow::HandleIpcJson(const std::string& requestJson) {
 }
 
 void MainWindow::OnTabStateChanged(uint64_t tabId) {
+    if (auto idx = FindTabIndexById(tabId); idx.has_value()) {
+        if (const auto* tab = TabAt(*idx)) {
+            RecordRecentLocation(tab->Title(), tab->AddressPath());
+        }
+    }
     if (auto* active = ActiveTab(); active && active->Id() == tabId) {
         SyncUiWithActiveTab();
     } else {
@@ -1338,8 +1498,14 @@ void MainWindow::OnTabStateChanged(uint64_t tabId) {
 void MainWindow::SyncUiWithActiveTab() {
     RefreshTabStrip();
     if (auto* active = ActiveTab()) {
+        RecordRecentLocation(active->Title(), active->AddressPath());
         m_navBar.SetPath(active->AddressPath(), active->Title());
         m_navBar.SetBookmarked(m_bookmarks.ContainsPath(active->AddressPath()));
+        m_navBar.SetNavigationState(
+            active->CanGoBack(),
+            active->CanGoForward(),
+            !active->History().empty() || !m_recentLocations.empty(),
+            active->CanCreateNewFolder());
         if (m_hwnd) {
             const std::wstring title = active->Title().empty()
                                            ? std::wstring(L"Etab")
@@ -1432,6 +1598,10 @@ bool MainWindow::HandleAppShortcut(const MSG& msg) {
         }
         if (vk == 'B' && shift) {
             ToggleBookmarkBar();
+            return true;
+        }
+        if (vk == 'N' && shift) {
+            CreateNewFolderInActiveTab();
             return true;
         }
         if ((vk == 'W' || vk == VK_F4) && !shift) {

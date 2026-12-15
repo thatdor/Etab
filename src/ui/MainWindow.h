@@ -55,6 +55,7 @@ public:
 
     void ToggleBookmarkBar();
     void ToggleCurrentFolderBookmark();
+    bool CreateNewFolderInActiveTab(std::wstring* outCreatedPath = nullptr);
 
     bool RestoreSession();
     void SaveSessionNow();
@@ -105,8 +106,15 @@ public:
     static constexpr UINT WM_APP_GO_FORWARD = WM_APP + 15;
 
 private:
+    struct RecentLocation {
+        std::wstring title;
+        std::wstring path;
+    };
+
     std::string HandleIpcJson(const std::string& requestJson);
     void ShowSettingsMenu(POINT screenPt);
+    void ShowRecentLocationsMenu(POINT screenPt);
+    void RecordRecentLocation(const std::wstring& title, const std::wstring& path);
     void OpenSettingsPage();
     void ImportOneCommanderBookmarks();
     void SaveSessionAsync();
@@ -152,6 +160,7 @@ private:
     std::vector<std::unique_ptr<TabSession>> m_tabs;
     std::optional<size_t> m_activeIndex;
     std::deque<UniquePidl> m_closedTabs;
+    std::deque<RecentLocation> m_recentLocations;
     std::deque<std::wstring> m_pendingBgFolders;
     uint64_t m_nextTabId = 1;
     bool m_sessionDirty = false;
