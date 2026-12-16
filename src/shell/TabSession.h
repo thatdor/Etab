@@ -22,6 +22,14 @@ struct TabHistoryItem {
     std::wstring path;
 };
 
+struct ViewItemEntry {
+    std::wstring displayName;
+    std::wstring parsingName;
+    std::wstring fullPath;
+    UniquePidl absolutePidl;
+    bool isFolder = false;
+};
+
 class TabSession final : public IExplorerSiteHost {
 public:
     using StateChangedCallback = std::function<void(TabSession&)>;
@@ -78,6 +86,9 @@ public:
     std::wstring CurrentFileSystemPath() const;
     std::wstring SelectedItemName() const;
     std::vector<std::wstring> SelectedItemPaths() const;
+    std::vector<ViewItemEntry> EnumerateCurrentViewItems(size_t maxItems = 10000) const;
+    bool SelectItemByAbsolutePidl(PCIDLIST_ABSOLUTE absPidl, bool focusView = false);
+    bool IsFileViewFocused() const;
     const std::wstring& Title() const noexcept { return m_title; }
     const std::wstring& AddressPath() const noexcept { return m_addressPath; }
     HICON Icon() const noexcept { return m_icon.get(); }

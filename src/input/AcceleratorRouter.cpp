@@ -27,16 +27,29 @@ bool AcceleratorRouter::ProcessMessage(IAcceleratorHost& host, MSG& msg) {
     if (!mainHwnd) {
         return false;
     }
-    if (msg.hwnd != mainHwnd && !IsChild(mainHwnd, msg.hwnd)) {
+    const HWND quickSearchHwnd = host.GetQuickSearchHwnd();
+    const bool inMain = (msg.hwnd == mainHwnd || IsChild(mainHwnd, msg.hwnd));
+    const bool inQuickSearch = quickSearchHwnd &&
+                               (msg.hwnd == quickSearchHwnd || IsChild(quickSearchHwnd, msg.hwnd));
+    if (!inMain && !inQuickSearch) {
         return false;
     }
 
     const HWND focusHwnd = GetFocus();
     const HWND addressEdit = host.GetAddressEditHwnd();
+    const HWND quickSearchEdit = host.GetQuickSearchEditHwnd();
 
     // 1. Address bar Edit control gets standard editing keys, plus Enter/Esc hooks.
     if (focusHwnd && focusHwnd == addressEdit) {
         if (host.HandleAddressEditKey(msg)) {
+            return true;
+        }
+        return false;
+    }
+
+    // 1b. QuickSearch overlay Edit control handles navigation/Enter/Esc/Ctrl+Shift+C.
+    if (focusHwnd && quickSearchEdit && focusHwnd == quickSearchEdit) {
+        if (host.HandleQuickSearchKey(msg)) {
             return true;
         }
         return false;
@@ -50,6 +63,13 @@ bool AcceleratorRouter::ProcessMessage(IAcceleratorHost& host, MSG& msg) {
     // 3. Application-level tab and navigation shortcuts.
     if (msg.message == WM_KEYDOWN || msg.message == WM_SYSKEYDOWN) {
         if (host.HandleAppShortcut(msg)) {
+            return true;
+        }
+    }
+
+    // 3b. Direct find-as-you-type activation when file view is focused.
+    if (msg.message == WM_KEYDOWN) {
+        if (host.TryBeginQuickSearchFromKey(msg)) {
             return true;
         }
     }

@@ -657,6 +657,95 @@ int main() {
                 return 1;
             }
             std::printf("[PASS] Per-tab navigation history & CreateNewFolderInActiveTab verified\n");
+
+            // 4b. QuickSearchOverlay (Pinyin initials, multi-token fuzzy, live DefView selection, bottom-right anchor)
+            if (etab::QuickSearchOverlay::BuildPinyinInitials(L"气动图.png") != L"qdt.png") {
+                std::printf("[FAIL] BuildPinyinInitials(气动图.png) returned '%ls'\n",
+                            etab::QuickSearchOverlay::BuildPinyinInitials(L"气动图.png").c_str());
+                return 1;
+            }
+
+            const std::filesystem::path qsChineseFile = parentDir / L"气动图.png";
+            const std::filesystem::path qsAsciiFile = parentDir / L"air-flow-press.png";
+            const std::filesystem::path qsOtherFile = parentDir / L"readme.txt";
+            {
+                std::ofstream(qsChineseFile) << "png\n";
+                std::ofstream(qsAsciiFile) << "png\n";
+                std::ofstream(qsOtherFile) << "txt\n";
+            }
+            SHChangeNotify(SHCNE_CREATE, SHCNF_PATHW | SHCNF_FLUSH, qsChineseFile.c_str(), nullptr);
+            SHChangeNotify(SHCNE_CREATE, SHCNF_PATHW | SHCNF_FLUSH, qsAsciiFile.c_str(), nullptr);
+            SHChangeNotify(SHCNE_CREATE, SHCNF_PATHW | SHCNF_FLUSH, qsOtherFile.c_str(), nullptr);
+            histTab->Refresh();
+            const bool viewPopulated = PumpUntil(6000, [&]() {
+                auto items = histTab->EnumerateCurrentViewItems();
+                bool hasChinese = false;
+                bool hasAscii = false;
+                for (const auto& it : items) {
+                    if (_wcsicmp(it.parsingName.c_str(), L"气动图.png") == 0) hasChinese = true;
+                    if (_wcsicmp(it.parsingName.c_str(), L"air-flow-press.png") == 0) hasAscii = true;
+                }
+                return hasChinese && hasAscii;
+            });
+            if (!viewPopulated) {
+                std::printf("[FAIL] View did not enumerate newly created QuickSearch test files\n");
+                return 1;
+            }
+
+            if (!win.OpenQuickSearch(L"qdt", false)) {
+                std::printf("[FAIL] OpenQuickSearch(qdt) returned false\n");
+                return 1;
+            }
+            if (!win.MutableQuickSearch().IsOpen() ||
+                win.MutableQuickSearch().MatchCount() < 1 ||
+                win.MutableQuickSearch().SelectedMatchName() != L"气动图.png") {
+                std::printf("[FAIL] QuickSearch Pinyin match failed (open=%d, count=%zu, sel='%ls')\n",
+                            win.MutableQuickSearch().IsOpen() ? 1 : 0,
+                            win.MutableQuickSearch().MatchCount(),
+                            win.MutableQuickSearch().SelectedMatchName().c_str());
+                return 1;
+            }
+            if (!PumpUntil(3000, [&]() { return histTab->SelectedItemName() == L"气动图.png"; })) {
+                std::printf("[FAIL] Live DefView highlight did not select 气动图.png (got '%ls')\n",
+                            histTab->SelectedItemName().c_str());
+                return 1;
+            }
+
+            win.MutableQuickSearch().SetQueryForTest(L"air png");
+            if (win.MutableQuickSearch().SelectedMatchName() != L"air-flow-press.png") {
+                std::printf("[FAIL] QuickSearch multi-token match failed (got '%ls')\n",
+                            win.MutableQuickSearch().SelectedMatchName().c_str());
+                return 1;
+            }
+            if (!PumpUntil(3000, [&]() { return histTab->SelectedItemName() == L"air-flow-press.png"; })) {
+                std::printf("[FAIL] Live DefView highlight did not select air-flow-press.png (got '%ls')\n",
+                            histTab->SelectedItemName().c_str());
+                return 1;
+            }
+
+            RECT mainWinRc{}, qsWinRc{};
+            GetWindowRect(win.Hwnd(), &mainWinRc);
+            GetWindowRect(win.MutableQuickSearch().Hwnd(), &qsWinRc);
+            if (qsWinRc.right > mainWinRc.right ||
+                qsWinRc.left < (mainWinRc.left + mainWinRc.right) / 2 ||
+                qsWinRc.bottom > mainWinRc.bottom ||
+                qsWinRc.top < (mainWinRc.top + mainWinRc.bottom) / 2) {
+                std::printf("[FAIL] QuickSearchOverlay not anchored in bottom-right quadrant: main=(%ld,%ld,%ld,%ld) qs=(%ld,%ld,%ld,%ld)\n",
+                            mainWinRc.left, mainWinRc.top, mainWinRc.right, mainWinRc.bottom,
+                            qsWinRc.left, qsWinRc.top, qsWinRc.right, qsWinRc.bottom);
+                return 1;
+            }
+
+            win.MutableQuickSearch().Hide(true);
+            if (win.MutableQuickSearch().IsOpen()) {
+                std::printf("[FAIL] QuickSearchOverlay did not close on Hide(true)\n");
+                return 1;
+            }
+            std::printf("[PASS] QuickSearchOverlay (Pinyin, multi-token, live sync, bottom-right) verified\n");
+
+            DeleteFileW(qsChineseFile.c_str());
+            DeleteFileW(qsAsciiFile.c_str());
+            DeleteFileW(qsOtherFile.c_str());
         }
 
         win.Destroy();

@@ -739,6 +739,109 @@ std::vector<std::wstring> TabSession::SelectedItemPaths() const {
     return result;
 }
 
+std::vector<ViewItemEntry> TabSession::EnumerateCurrentViewItems(size_t maxItems) const {
+    std::vector<ViewItemEntry> result;
+    if (!m_browser || maxItems == 0) {
+        return result;
+    }
+    wil::com_ptr<IFolderView2> folderView;
+    if (FAILED(m_browser->GetCurrentView(IID_PPV_ARGS(&folderView))) || !folderView) {
+        return result;
+    }
+    wil::com_ptr<IShellItemArray> items;
+    if (FAILED(folderView->Items(SVGIO_ALLVIEW, IID_PPV_ARGS(&items))) || !items) {
+        return result;
+    }
+    DWORD count = 0;
+    if (FAILED(items->GetCount(&count)) || count == 0) {
+        return result;
+    }
+
+    const size_t limit = std::min<size_t>(count, maxItems);
+    result.reserve(limit);
+    for (DWORD i = 0; i < static_cast<DWORD>(limit); ++i) {
+        wil::com_ptr<IShellItem> item;
+        if (FAILED(items->GetItemAt(i, &item)) || !item) {
+            continue;
+        }
+        ViewItemEntry entry;
+        wil::unique_cotaskmem_string str;
+        if (SUCCEEDED(item->GetDisplayName(SIGDN_PARENTRELATIVEPARSING, &str)) && str) {
+            entry.parsingName = str.get();
+        }
+        str.reset();
+        if (SUCCEEDED(item->GetDisplayName(SIGDN_NORMALDISPLAY, &str)) && str) {
+            entry.displayName = str.get();
+        }
+        if (entry.parsingName.empty()) {
+            entry.parsingName = entry.displayName;
+        }
+        if (entry.displayName.empty()) {
+            entry.displayName = entry.parsingName;
+        }
+        if (entry.displayName.empty()) {
+            continue;
+        }
+        str.reset();
+        if (SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &str)) && str) {
+            entry.fullPath = str.get();
+        }
+        SFGAOF attrs = 0;
+        if (SUCCEEDED(item->GetAttributes(SFGAO_FOLDER | SFGAO_STREAM, &attrs))) {
+            entry.isFolder = ((attrs & SFGAO_FOLDER) != 0) && ((attrs & SFGAO_STREAM) == 0);
+        }
+        PIDLIST_ABSOLUTE rawPidl = nullptr;
+        if (SUCCEEDED(SHGetIDListFromObject(item.get(), &rawPidl)) && rawPidl) {
+            entry.absolutePidl.reset(rawPidl);
+        }
+        result.push_back(std::move(entry));
+    }
+    return result;
+}
+
+bool TabSession::SelectItemByAbsolutePidl(PCIDLIST_ABSOLUTE absPidl, bool focusView) {
+    if (!m_browser || !absPidl) {
+        return false;
+    }
+    PCUITEMID_CHILD childPidl = ILFindLastID(absPidl);
+    if (!childPidl) {
+        return false;
+    }
+    wil::com_ptr<IFolderView2> folderView;
+    if (FAILED(m_browser->GetCurrentView(IID_PPV_ARGS(&folderView))) || !folderView) {
+        return false;
+    }
+    const HRESULT hr = folderView->SelectAndPositionItems(
+        1,
+        &childPidl,
+        nullptr,
+        SVSI_SELECT | SVSI_DESELECTOTHERS | SVSI_ENSUREVISIBLE | SVSI_FOCUSED);
+    if (SUCCEEDED(hr) && focusView) {
+        FocusView();
+    }
+    return SUCCEEDED(hr);
+}
+
+bool TabSession::IsFileViewFocused() const {
+    if (!m_initialized || !m_containerHwnd || !IsWindow(m_containerHwnd)) {
+        return false;
+    }
+    const HWND focus = GetFocus();
+    if (!focus) {
+        return false;
+    }
+    if (focus != m_containerHwnd && !IsChild(m_containerHwnd, focus)) {
+        return false;
+    }
+    wchar_t cls[64]{};
+    if (GetClassNameW(focus, cls, static_cast<int>(std::size(cls))) > 0) {
+        if (_wcsicmp(cls, L"Edit") == 0 || _wcsicmp(cls, L"SysTreeView32") == 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
 void TabSession::RefreshMetadataFromPidl(PCIDLIST_ABSOLUTE pidl) {
     if (!pidl) {
         m_title = L"New Tab";

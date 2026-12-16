@@ -1,0 +1,114 @@
+#pragma once
+
+#include "shell/IconCache.h"
+#include "shell/TabSession.h"
+
+#include <windows.h>
+#include <wil/resource.h>
+
+#include <functional>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace etab {
+
+struct QuickSearchCallbacks {
+    std::function<void(const ViewItemEntry& item)> onHighlightItem;
+    std::function<void(const ViewItemEntry& item)> onActivateItem;
+    std::function<void(const ViewItemEntry& item)> onLocateItem;
+    std::function<void(const ViewItemEntry& item)> onCopyItemPath;
+    std::function<void(bool restoreViewFocus)> onDismissed;
+};
+
+class QuickSearchOverlay {
+public:
+    QuickSearchOverlay() = default;
+    ~QuickSearchOverlay();
+
+    QuickSearchOverlay(const QuickSearchOverlay&) = delete;
+    QuickSearchOverlay& operator=(const QuickSearchOverlay&) = delete;
+
+    bool Show(HWND ownerHwnd,
+              const RECT& viewBoundsScreen,
+              UINT dpi,
+              IconCache* iconCache,
+              std::vector<ViewItemEntry> items,
+              std::wstring initialQuery,
+              bool closeOnEmptyBackspace,
+              QuickSearchCallbacks callbacks);
+    void Hide(bool restoreViewFocus = false);
+    void Reposition(const RECT& viewBoundsScreen, UINT dpi);
+
+    bool IsOpen() const noexcept;
+    HWND Hwnd() const noexcept { return m_hwnd; }
+    HWND EditHwnd() const noexcept { return m_editHwnd; }
+
+    bool HandleKeyMessage(const MSG& msg);
+
+    // Test & programmatic helpers
+    void SetQueryForTest(const std::wstring& query);
+    size_t MatchCount() const noexcept { return m_matches.size(); }
+    std::wstring SelectedMatchName() const;
+    void MoveSelection(int delta);
+
+    // Pure matching helpers (public for unit testing)
+    static std::wstring BuildPinyinInitials(std::wstring_view text);
+    static int ScoreMatch(std::wstring_view queryLower,
+                          std::wstring_view nameLower,
+                          std::wstring_view pinyinLower,
+                          bool isFolder);
+
+private:
+    struct IndexedItemMeta {
+        std::wstring lowerName;
+        std::wstring pinyinInitials;
+    };
+
+    struct MatchEntry {
+        size_t itemIndex = 0;
+        int score = 0;
+    };
+
+    int Scale(int dip) const noexcept;
+    void RebuildFonts();
+    void Refilter();
+    void UpdateWindowGeometry();
+    void Paint(HDC hdc);
+    int HitTestRow(POINT clientPt) const noexcept;
+    void NotifyHighlightChanged();
+    void TriggerSelected(bool locateOnly);
+    void CopySelectedPath();
+
+    static void EnsureClassRegistered(HINSTANCE hInst);
+    static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
+    LRESULT HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam);
+
+    HWND m_ownerHwnd = nullptr;
+    HWND m_hwnd = nullptr;
+    HWND m_editHwnd = nullptr;
+    UINT m_dpi = 96;
+    RECT m_viewBoundsScreen{};
+    IconCache* m_iconCache = nullptr;
+
+    wil::unique_hfont m_font;
+    wil::unique_hfont m_badgeFont;
+    wil::unique_hfont m_iconFont;
+    wil::unique_hbrush m_editBgBrush;
+
+    std::vector<ViewItemEntry> m_items;
+    std::vector<IndexedItemMeta> m_itemMeta;
+    std::vector<MatchEntry> m_matches;
+    std::wstring m_query;
+    size_t m_selectedIndex = 0;
+    size_t m_scrollOffset = 0;
+    int m_hoverRow = -1;
+
+    bool m_closeOnEmptyBackspace = false;
+    bool m_suppressDeactivate = false;
+    bool m_updatingEdit = false;
+    bool m_trackingMouse = false;
+    QuickSearchCallbacks m_callbacks;
+};
+
+}  // namespace etab

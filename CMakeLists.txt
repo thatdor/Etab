@@ -39,6 +39,7 @@ add_library(etab_core STATIC
   src/ui/SettingsDialog.cpp
   src/ui/BookmarkPopupMenu.cpp
   src/ui/BookmarkBar.cpp
+  src/ui/QuickSearchOverlay.cpp
   src/ui/MainWindow.cpp
   src/input/AcceleratorRouter.cpp
   src/input/MouseHookManager.cpp

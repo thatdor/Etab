@@ -386,6 +386,7 @@ void MainWindow::Destroy() {
     }
 
     m_bookmarkMenu.DismissAll();
+    m_quickSearch.Hide(false);
     m_ipcServer.Stop();
     m_winEHook.Uninstall();
     m_mouseHook.Uninstall();
@@ -424,6 +425,14 @@ RECT MainWindow::ComputeViewBounds() const {
         std::min<int>(topOffset, rc.bottom),
         std::max<int>(1, rc.right),
         std::max<int>(topOffset + 1, rc.bottom)};
+}
+
+RECT MainWindow::ComputeViewBoundsScreen() const {
+    RECT rc = ComputeViewBounds();
+    if (m_hwnd && IsWindow(m_hwnd)) {
+        MapWindowPoints(m_hwnd, HWND_DESKTOP, reinterpret_cast<LPPOINT>(&rc), 2);
+    }
+    return rc;
 }
 
 void MainWindow::LayoutChildren() {
@@ -538,6 +547,8 @@ bool MainWindow::SwitchToTab(size_t index) {
         return false;
     }
 
+    m_quickSearch.Hide(false);
+
     if (m_activeIndex.has_value() && *m_activeIndex != index && *m_activeIndex < m_tabs.size()) {
         if (auto* prev = m_tabs[*m_activeIndex].get()) {
             prev->SetVisible(false);
@@ -570,6 +581,8 @@ bool MainWindow::CloseTab(size_t index) {
     if (index >= m_tabs.size()) {
         return false;
     }
+
+    m_quickSearch.Hide(false);
 
     auto& victim = m_tabs[index];
     if (victim) {
@@ -1577,6 +1590,10 @@ void MainWindow::OnTabStateChanged(uint64_t tabId) {
         }
     }
     if (auto* active = ActiveTab(); active && active->Id() == tabId) {
+        if (m_quickSearch.IsOpen() &&
+            NormalizePathKey(active->AddressPath()) != m_quickSearchFolderKey) {
+            m_quickSearch.Hide(false);
+        }
         SyncUiWithActiveTab();
     } else {
         RefreshTabStrip();
@@ -1663,6 +1680,178 @@ bool MainWindow::HandleAddressEditKey(const MSG& msg) {
     return m_navBar.HandleEditKey(msg);
 }
 
+bool MainWindow::HandleQuickSearchKey(const MSG& msg) {
+    return m_quickSearch.HandleKeyMessage(msg);
+}
+
+bool MainWindow::OpenQuickSearch(std::wstring initialQuery, bool closeOnEmptyBackspace) {
+    TabSession* active = ActiveTab();
+    if (!active || !active->IsInitialized() || !m_hwnd || !IsWindow(m_hwnd)) {
+        return false;
+    }
+
+    std::vector<ViewItemEntry> items = active->EnumerateCurrentViewItems();
+    m_quickSearchFolderKey = NormalizePathKey(active->AddressPath());
+    const RECT viewScreen = ComputeViewBoundsScreen();
+
+    return m_quickSearch.Show(
+        m_hwnd,
+        viewScreen,
+        m_dpi,
+        &m_iconCache,
+        std::move(items),
+        std::move(initialQuery),
+        closeOnEmptyBackspace,
+        QuickSearchCallbacks{
+            .onHighlightItem = [this](const ViewItemEntry& item) {
+                if (auto* t = ActiveTab(); t && item.absolutePidl) {
+                    t->SelectItemByAbsolutePidl(item.absolutePidl.get(), false);
+                }
+            },
+            .onActivateItem = [this](const ViewItemEntry& item) {
+                if (item.isFolder) {
+                    if (auto* t = ActiveTab()) {
+                        bool navOk = false;
+                        if (item.absolutePidl) {
+                            navOk = t->NavigateToPidl(item.absolutePidl.get());
+                        } else if (!item.fullPath.empty()) {
+                            navOk = t->NavigateToPath(item.fullPath);
+                        }
+                        if (navOk) {
+                            t->FocusView();
+                        }
+                    }
+                    return;
+                }
+
+                if (auto* t = ActiveTab()) {
+                    if (item.absolutePidl) {
+                        t->SelectItemByAbsolutePidl(item.absolutePidl.get(), true);
+                    } else {
+                        t->FocusView();
+                    }
+                }
+                SHELLEXECUTEINFOW sei{};
+                sei.cbSize = sizeof(sei);
+                sei.hwnd = m_hwnd;
+                sei.nShow = SW_SHOWNORMAL;
+                if (!item.fullPath.empty()) {
+                    sei.fMask = SEE_MASK_FLAG_NO_UI;
+                    sei.lpFile = item.fullPath.c_str();
+                    ShellExecuteExW(&sei);
+                } else if (item.absolutePidl) {
+                    sei.fMask = SEE_MASK_IDLIST | SEE_MASK_FLAG_NO_UI;
+                    sei.lpIDList = item.absolutePidl.get();
+                    ShellExecuteExW(&sei);
+                }
+            },
+            .onLocateItem = [this](const ViewItemEntry& item) {
+                if (auto* t = ActiveTab(); t && item.absolutePidl) {
+                    t->SelectItemByAbsolutePidl(item.absolutePidl.get(), true);
+                }
+            },
+            .onCopyItemPath = [this](const ViewItemEntry& item) {
+                const std::wstring& path = !item.fullPath.empty() ? item.fullPath : item.displayName;
+                CopyTextToClipboard(m_hwnd, path);
+            },
+            .onDismissed = [this](bool restoreViewFocus) {
+                m_quickSearchFolderKey.clear();
+                if (restoreViewFocus) {
+                    if (auto* t = ActiveTab()) {
+                        t->FocusView();
+                    }
+                }
+            },
+        });
+}
+
+bool MainWindow::TryBeginQuickSearchFromKey(MSG& msg) {
+    if (msg.message != WM_KEYDOWN || IsCtrlDown() || IsAltDown()) {
+        return false;
+    }
+    if (m_quickSearch.IsOpen() || m_bookmarkMenu.IsOpen()) {
+        return false;
+    }
+    TabSession* active = ActiveTab();
+    if (!active || !active->IsInitialized()) {
+        return false;
+    }
+    if (!active->IsFileViewFocused() && GetFocus() != m_hwnd) {
+        return false;
+    }
+
+    const WPARAM vk = msg.wParam;
+    if (vk == VK_PROCESSKEY) {
+        if (OpenQuickSearch(L"", true) && m_quickSearch.EditHwnd()) {
+            msg.hwnd = m_quickSearch.EditHwnd();
+        }
+        return false;
+    }
+
+    switch (vk) {
+    case VK_SPACE:
+    case VK_RETURN:
+    case VK_ESCAPE:
+    case VK_TAB:
+    case VK_BACK:
+    case VK_DELETE:
+    case VK_INSERT:
+    case VK_HOME:
+    case VK_END:
+    case VK_PRIOR:
+    case VK_NEXT:
+    case VK_LEFT:
+    case VK_RIGHT:
+    case VK_UP:
+    case VK_DOWN:
+    case VK_SHIFT:
+    case VK_LSHIFT:
+    case VK_RSHIFT:
+    case VK_CONTROL:
+    case VK_LCONTROL:
+    case VK_RCONTROL:
+    case VK_MENU:
+    case VK_LMENU:
+    case VK_RMENU:
+    case VK_LWIN:
+    case VK_RWIN:
+    case VK_APPS:
+    case VK_CAPITAL:
+    case VK_NUMLOCK:
+    case VK_SCROLL:
+    case VK_SNAPSHOT:
+    case VK_PAUSE:
+        return false;
+    default:
+        break;
+    }
+    if (vk >= VK_F1 && vk <= VK_F24) {
+        return false;
+    }
+
+    const HKL hkl = GetKeyboardLayout(0);
+    if ((MapVirtualKeyExW(static_cast<UINT>(vk), MAPVK_VK_TO_CHAR, hkl) & 0x80000000U) != 0) {
+        return false;
+    }
+
+    BYTE keyState[256]{};
+    GetKeyboardState(keyState);
+    wchar_t buf[8]{};
+    const UINT scanCode = static_cast<UINT>((msg.lParam >> 16) & 0xFF);
+    const int rc = ToUnicodeEx(
+        static_cast<UINT>(vk),
+        scanCode,
+        keyState,
+        buf,
+        static_cast<int>(std::size(buf)),
+        0,
+        hkl);
+    if (rc == 1 && buf[0] > 0x20 && buf[0] != 0x7F) {
+        return OpenQuickSearch(std::wstring(1, buf[0]), true);
+    }
+    return false;
+}
+
 bool MainWindow::HandleAppShortcut(const MSG& msg) {
     const WPARAM vk = msg.wParam;
     const bool ctrl = IsCtrlDown();
@@ -1670,6 +1859,10 @@ bool MainWindow::HandleAppShortcut(const MSG& msg) {
     const bool alt = IsAltDown();
 
     if (!ctrl && !shift && !alt && vk == VK_ESCAPE) {
+        if (m_quickSearch.IsOpen()) {
+            m_quickSearch.Hide(true);
+            return true;
+        }
         if (m_bookmarkMenu.IsOpen()) {
             m_bookmarkMenu.DismissAll();
             return true;
@@ -1721,6 +1914,10 @@ bool MainWindow::HandleAppShortcut(const MSG& msg) {
         }
         if (vk == 'L' && !shift) {
             m_navBar.FocusAddressBar();
+            return true;
+        }
+        if (vk == 'F' && !shift) {
+            OpenQuickSearch(L"", false);
             return true;
         }
         if (vk == 'R' && !shift) {
@@ -1834,22 +2031,36 @@ LRESULT MainWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
 
     case WM_ACTIVATE: {
         const bool active = (LOWORD(wParam) != WA_INACTIVE);
+        const HWND otherHwnd = reinterpret_cast<HWND>(lParam);
+        if (!active && m_quickSearch.Hwnd() && otherHwnd == m_quickSearch.Hwnd()) {
+            m_tabStrip.SetWindowActive(true);
+            return 0;
+        }
         m_tabStrip.SetWindowActive(active);
         if (!active) {
             m_bookmarkMenu.DismissAll();
+            m_quickSearch.Hide(false);
         }
         return 0;
     }
 
     case WM_SIZE:
         m_tabStrip.SetMaximized(wParam == SIZE_MAXIMIZED);
-        if (wParam != SIZE_MINIMIZED) {
+        if (wParam == SIZE_MINIMIZED) {
+            m_quickSearch.Hide(false);
+        } else {
             LayoutChildren();
+            if (m_quickSearch.IsOpen()) {
+                m_quickSearch.Reposition(ComputeViewBoundsScreen(), m_dpi);
+            }
             ScheduleSessionSave();
         }
         return 0;
 
     case WM_MOVE:
+        if (m_quickSearch.IsOpen()) {
+            m_quickSearch.Reposition(ComputeViewBoundsScreen(), m_dpi);
+        }
         ScheduleSessionSave();
         return 0;
 
@@ -1869,6 +2080,9 @@ LRESULT MainWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             suggested->bottom - suggested->top,
             SWP_NOZORDER | SWP_NOACTIVATE);
         LayoutChildren();
+        if (m_quickSearch.IsOpen()) {
+            m_quickSearch.Reposition(ComputeViewBoundsScreen(), m_dpi);
+        }
         return 0;
     }
 
@@ -1947,6 +2161,7 @@ LRESULT MainWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
     case WM_DESTROY:
         KillTimer(m_hwnd, kSessionSaveTimerId);
         m_bookmarkMenu.DismissAll();
+        m_quickSearch.Hide(false);
         m_ipcServer.Stop();
         m_winEHook.Uninstall();
         m_mouseHook.Uninstall();

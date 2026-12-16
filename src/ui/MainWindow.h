@@ -13,6 +13,7 @@
 #include "ui/BookmarkBar.h"
 #include "ui/BookmarkPopupMenu.h"
 #include "ui/NavBar.h"
+#include "ui/QuickSearchOverlay.h"
 #include "ui/TabStrip.h"
 
 #include <windows.h>
@@ -81,14 +82,20 @@ public:
     const NavBar& GetNavBar() const noexcept { return m_navBar; }
     const BookmarkBar& GetBookmarkBar() const noexcept { return m_bookmarkBar; }
     BookmarkBar& MutableBookmarkBar() noexcept { return m_bookmarkBar; }
+    QuickSearchOverlay& MutableQuickSearch() noexcept { return m_quickSearch; }
+    bool OpenQuickSearch(std::wstring initialQuery = {}, bool closeOnEmptyBackspace = false);
 
     HWND Hwnd() const noexcept { return m_hwnd; }
 
     // IAcceleratorHost
     HWND GetMainHwnd() const override { return m_hwnd; }
     HWND GetAddressEditHwnd() const override { return m_navBar.AddressEditHwnd(); }
+    HWND GetQuickSearchHwnd() const override { return m_quickSearch.Hwnd(); }
+    HWND GetQuickSearchEditHwnd() const override { return m_quickSearch.EditHwnd(); }
     bool HandleAddressEditKey(const MSG& msg) override;
+    bool HandleQuickSearchKey(const MSG& msg) override;
     bool HandleAppShortcut(const MSG& msg) override;
+    bool TryBeginQuickSearchFromKey(MSG& msg) override;
     bool TranslateActiveViewAccelerator(MSG& msg) override;
 
     // IMouseHookHost
@@ -125,6 +132,7 @@ private:
     size_t InsertTab(PCIDLIST_ABSOLUTE pidl, bool pinned);
     void LayoutChildren();
     RECT ComputeViewBounds() const;
+    RECT ComputeViewBoundsScreen() const;
     void SyncUiWithActiveTab();
     void RefreshTabStrip();
     void OnTabStateChanged(uint64_t tabId);
@@ -162,6 +170,8 @@ private:
     TabStrip m_tabStrip;
     NavBar m_navBar;
     BookmarkBar m_bookmarkBar;
+    QuickSearchOverlay m_quickSearch;
+    std::wstring m_quickSearchFolderKey;
 
     std::vector<std::unique_ptr<TabSession>> m_tabs;
     std::optional<size_t> m_activeIndex;
