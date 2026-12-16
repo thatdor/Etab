@@ -16,6 +16,7 @@
 #include "ui/TabStrip.h"
 
 #include <windows.h>
+#include <wil/resource.h>
 
 #include <cstdint>
 #include <deque>
@@ -132,6 +133,7 @@ private:
     void ScheduleSessionSave();
     SessionState BuildSessionState() const;
     void ApplyWindowPlacement(const WindowPlacementState& wp);
+    void UpdateWindowIcons();
 
     static void EnsureClassRegistered(HINSTANCE hInst);
     static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
@@ -145,6 +147,8 @@ private:
 
     HWND m_hwnd = nullptr;
     UINT m_dpi = 96;
+    wil::unique_hicon m_appIconBig;
+    wil::unique_hicon m_appIconSmall;
 
     IconCache m_iconCache;
     BookmarkModel m_bookmarks;

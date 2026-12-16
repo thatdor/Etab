@@ -150,15 +150,23 @@ int main() {
             return 1;
         }
 
-        // Probe empty caption drag area in TabStrip (near x = 70% of width, y = 20).
+        // Probe empty caption drag area in TabStrip (near x = 65% of width, vertical center).
         RECT stripRc{};
         GetWindowRect(win.GetTabStrip().Hwnd(), &stripRc);
         const int probeX = stripRc.left + (stripRc.right - stripRc.left) * 65 / 100;
-        const int probeY = stripRc.top + 20;
+        const int probeY = stripRc.top + (stripRc.bottom - stripRc.top) / 2;
         const LRESULT hit = SendMessageW(win.Hwnd(), WM_NCHITTEST, 0, MAKELPARAM(probeX, probeY));
         std::printf("[INFO] WM_NCHITTEST in empty TabStrip returned %Id (HTCAPTION=%d)\n", hit, HTCAPTION);
         if (hit != HTCAPTION) {
             std::printf("[FAIL] Expected HTCAPTION in empty TabStrip drag area\n");
+            return 1;
+        }
+
+        // Verify embedded app icon is applied for both ICON_BIG and ICON_SMALL.
+        const LRESULT bigIcon = SendMessageW(win.Hwnd(), WM_GETICON, ICON_BIG, 0);
+        const LRESULT smallIcon = SendMessageW(win.Hwnd(), WM_GETICON, ICON_SMALL, 0);
+        if (bigIcon == 0 || smallIcon == 0) {
+            std::printf("[FAIL] Expected non-null window icons (ICON_BIG=%Id, ICON_SMALL=%Id)\n", bigIcon, smallIcon);
             return 1;
         }
 
@@ -168,6 +176,13 @@ int main() {
         const int hInitTab = win.GetTabStrip().PreferredHeight();
         const int hInitNav = win.GetNavBar().PreferredHeight();
         const int hInitBm = win.GetBookmarkBar().PreferredHeight();
+        const int expectedTabH = MulDiv(30, static_cast<int>(initDpi), 96);
+        if (hInitTab != expectedTabH) {
+            std::printf("[FAIL] Expected compact TabStrip height %d at DPI %u, got %d\n", expectedTabH, initDpi, hInitTab);
+            return 1;
+        }
+        std::printf("[PASS] App icons (ICON_BIG/ICON_SMALL) and compact TabStrip height (%dpx @ %u DPI) verified\n",
+                    hInitTab, initDpi);
 
         RECT higherRc{winRc.left, winRc.top, winRc.left + 1400, winRc.top + 900};
         SendMessageW(win.Hwnd(), WM_DPICHANGED, MAKEWPARAM(higherDpi, higherDpi), reinterpret_cast<LPARAM>(&higherRc));

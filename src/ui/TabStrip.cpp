@@ -9,11 +9,11 @@ namespace etab {
 namespace {
 
 constexpr wchar_t kTabStripClassName[] = L"EtabTabStrip";
-constexpr int kBaseHeightDip = 38;
-constexpr int kPinnedTabWidthDip = 38;
+constexpr int kBaseHeightDip = 30;
+constexpr int kPinnedTabWidthDip = 34;
 constexpr int kTabMinWidthDip = 72;
 constexpr int kTabMaxWidthDip = 220;
-constexpr int kNewBtnWidthDip = 30;
+constexpr int kNewBtnWidthDip = 28;
 constexpr int kCaptionBtnWidthDip = 46;
 
 }  // namespace
@@ -142,7 +142,7 @@ void TabStrip::SetWindowActive(bool active) {
 }
 
 bool TabStrip::IsCaptionDragPoint(POINT clientPt) const noexcept {
-    if (!m_maximized && clientPt.y < Scale(5)) {
+    if (!m_maximized && clientPt.y < Scale(4)) {
         return false;
     }
     return HitTest(clientPt).zone == HitZone::None;
@@ -172,7 +172,7 @@ void TabStrip::RecomputeLayouts() {
     GetClientRect(m_hwnd, &rc);
     const int clientW = rc.right - rc.left;
     const int clientH = rc.bottom - rc.top;
-    const int topPad = Scale(6);
+    const int topPad = Scale(4);
     const int leftPad = Scale(6);
     const int gap = Scale(2);
     const int newBtnW = Scale(kNewBtnWidthDip);
@@ -226,9 +226,10 @@ void TabStrip::RecomputeLayouts() {
         curX += w + gap;
     }
 
-    const int btnTop = topPad + ((clientH - topPad) - Scale(24)) / 2;
+    const int newBtnH = Scale(22);
+    const int btnTop = topPad + ((clientH - topPad) - newBtnH) / 2;
     const int btnX = std::min(curX + Scale(4), std::max(leftPad, clientW - capTotalW - newBtnW - Scale(6)));
-    m_newTabRect = RECT{btnX, btnTop, btnX + newBtnW, btnTop + Scale(24)};
+    m_newTabRect = RECT{btnX, btnTop, btnX + newBtnW, btnTop + newBtnH};
 }
 
 TabStrip::HitResult TabStrip::HitTest(POINT pt) const noexcept {
@@ -347,8 +348,8 @@ void TabStrip::Paint(HDC hdc) {
         } else {
             HPEN sepPen = CreatePen(PS_SOLID, 1, RGB(194, 198, 204));
             HGDIOBJ prevPen = SelectObject(memDc, sepPen);
-            MoveToEx(memDc, layout.tabRect.right, layout.tabRect.top + Scale(5), nullptr);
-            LineTo(memDc, layout.tabRect.right, layout.tabRect.bottom - Scale(6));
+            MoveToEx(memDc, layout.tabRect.right, layout.tabRect.top + Scale(4), nullptr);
+            LineTo(memDc, layout.tabRect.right, layout.tabRect.bottom - Scale(5));
             SelectObject(memDc, prevPen);
             DeleteObject(sepPen);
         }
@@ -436,7 +437,7 @@ LRESULT TabStrip::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
         POINT screenPt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
         POINT pt = screenPt;
         ScreenToClient(m_hwnd, &pt);
-        if (!m_maximized && pt.y < Scale(5)) {
+        if (!m_maximized && pt.y < Scale(4)) {
             return HTTRANSPARENT;
         }
         if (HitTest(pt).zone == HitZone::None) {

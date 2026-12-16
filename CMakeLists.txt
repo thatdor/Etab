@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(Etab LANGUAGES CXX)
+project(Etab LANGUAGES CXX RC)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -49,6 +49,7 @@ add_library(etab_core STATIC
 
 target_include_directories(etab_core PUBLIC
   ${CMAKE_CURRENT_SOURCE_DIR}/src
+  ${CMAKE_CURRENT_SOURCE_DIR}/resources
 )
 
 target_compile_definitions(etab_core PUBLIC
@@ -90,6 +91,7 @@ target_link_libraries(etab_core PUBLIC
 add_executable(Etab WIN32
   src/app/main.cpp
   resources/app.manifest
+  resources/etab.rc
 )
 target_link_libraries(Etab PRIVATE etab_core)
 
@@ -102,6 +104,7 @@ target_link_libraries(etab_m1_test PRIVATE etab_core)
 add_executable(etab_m2_test
   tests/m2_smoke_test.cpp
   resources/app.manifest
+  resources/etab.rc
 )
 target_link_libraries(etab_m2_test PRIVATE etab_core)
 

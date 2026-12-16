@@ -1,6 +1,7 @@
 #include "ui/MainWindow.h"
 
 #include "integration/ExplorerIntegration.h"
+#include "resource.h"
 #include "ui/SettingsDialog.h"
 
 #include <dwmapi.h>
@@ -126,8 +127,26 @@ void MainWindow::EnsureClassRegistered(HINSTANCE hInst) {
     wc.style = CS_DBLCLKS;
     wc.lpfnWndProc = &MainWindow::WndProc;
     wc.hInstance = hInst;
-    wc.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
-    wc.hIconSm = LoadIconW(nullptr, IDI_APPLICATION);
+    wc.hIcon = static_cast<HICON>(LoadImageW(
+        hInst,
+        MAKEINTRESOURCEW(IDI_ETAB_APP),
+        IMAGE_ICON,
+        GetSystemMetrics(SM_CXICON),
+        GetSystemMetrics(SM_CYICON),
+        LR_DEFAULTCOLOR | LR_SHARED));
+    if (!wc.hIcon) {
+        wc.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
+    }
+    wc.hIconSm = static_cast<HICON>(LoadImageW(
+        hInst,
+        MAKEINTRESOURCEW(IDI_ETAB_APP),
+        IMAGE_ICON,
+        GetSystemMetrics(SM_CXSMICON),
+        GetSystemMetrics(SM_CYSMICON),
+        LR_DEFAULTCOLOR | LR_SHARED));
+    if (!wc.hIconSm) {
+        wc.hIconSm = LoadIconW(nullptr, IDI_APPLICATION);
+    }
     wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
     wc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_WINDOW + 1);
     wc.lpszClassName = kMainWindowClassName;
@@ -166,7 +185,7 @@ bool MainWindow::Create(int nCmdShow, bool enableSingleInstancePipe) {
     EnsureClassRegistered(hInst);
 
     HWND hwnd = CreateWindowExW(
-        0,
+        WS_EX_APPWINDOW,
         kMainWindowClassName,
         L"Etab",
         WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
@@ -186,6 +205,7 @@ bool MainWindow::Create(int nCmdShow, bool enableSingleInstancePipe) {
     if (m_dpi == 0) {
         m_dpi = 96;
     }
+    UpdateWindowIcons();
 
     const MARGINS margins{0, 0, 1, 0};
     DwmExtendFrameIntoClientArea(m_hwnd, &margins);
@@ -346,6 +366,8 @@ void MainWindow::Destroy() {
         DestroyWindow(m_hwnd);
     }
     m_hwnd = nullptr;
+    m_appIconBig.reset();
+    m_appIconSmall.reset();
     JoinSessionSaveThread();
     m_iconCache.Shutdown();
 }
@@ -1762,6 +1784,7 @@ LRESULT MainWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
 
     case WM_DPICHANGED: {
         m_dpi = HIWORD(wParam);
+        UpdateWindowIcons();
         m_tabStrip.SetDpi(m_dpi);
         m_navBar.SetDpi(m_dpi);
         m_bookmarkBar.SetDpi(m_dpi);
@@ -1871,6 +1894,31 @@ LRESULT MainWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
 
     default:
         return DefWindowProcW(m_hwnd, msg, wParam, lParam);
+    }
+}
+
+void MainWindow::UpdateWindowIcons() {
+    if (!m_hwnd) {
+        return;
+    }
+    const HINSTANCE hInst = GetModuleHandleW(nullptr);
+    const int bigW = GetSystemMetricsForDpi(SM_CXICON, m_dpi);
+    const int bigH = GetSystemMetricsForDpi(SM_CYICON, m_dpi);
+    const int smW = GetSystemMetricsForDpi(SM_CXSMICON, m_dpi);
+    const int smH = GetSystemMetricsForDpi(SM_CYSMICON, m_dpi);
+
+    wil::unique_hicon newBig(static_cast<HICON>(LoadImageW(
+        hInst, MAKEINTRESOURCEW(IDI_ETAB_APP), IMAGE_ICON, bigW, bigH, LR_DEFAULTCOLOR)));
+    if (newBig) {
+        SendMessageW(m_hwnd, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(newBig.get()));
+        m_appIconBig = std::move(newBig);
+    }
+
+    wil::unique_hicon newSmall(static_cast<HICON>(LoadImageW(
+        hInst, MAKEINTRESOURCEW(IDI_ETAB_APP), IMAGE_ICON, smW, smH, LR_DEFAULTCOLOR)));
+    if (newSmall) {
+        SendMessageW(m_hwnd, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(newSmall.get()));
+        m_appIconSmall = std::move(newSmall);
     }
 }
 
