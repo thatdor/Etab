@@ -77,6 +77,26 @@ bool PathsEqualInsensitive(const std::wstring& a, const std::wstring& b) {
     return norm(a) == norm(b);
 }
 
+std::wstring ReadClipboardText() {
+    std::wstring text;
+    for (int attempt = 0; attempt < 5; ++attempt) {
+        if (OpenClipboard(nullptr)) {
+            HANDLE hData = GetClipboardData(CF_UNICODETEXT);
+            if (hData) {
+                const wchar_t* ptr = static_cast<const wchar_t*>(GlobalLock(hData));
+                if (ptr) {
+                    text.assign(ptr);
+                    GlobalUnlock(hData);
+                }
+            }
+            CloseClipboard();
+            break;
+        }
+        Sleep(10);
+    }
+    return text;
+}
+
 template <typename Fn>
 void RunWithPumpedUi(Fn&& workerFn) {
     std::atomic<bool> done{false};
@@ -250,6 +270,99 @@ int main() {
             return 1;
         }
         std::printf("[PASS] IPC open_and_select verified\n");
+
+        // 4b. open_and_select with new_tab=true targeting alphaFile
+        const size_t tabsBeforeNewSel = win.TabCount();
+        std::string newSelRespStr;
+        bool newSelOk = false;
+        const std::string newSelReq = nlohmann::json({
+            {"cmd", "open_and_select"},
+            {"path", WideToUtf8(alphaFile.wstring())},
+            {"new_tab", true},
+            {"activate", true},
+        }).dump();
+        RunWithPumpedUi([&]() {
+            newSelOk = etab::IpcServer::SendCommandToPipe(pipeName, newSelReq, &newSelRespStr);
+        });
+        if (!newSelOk || !nlohmann::json::parse(newSelRespStr).value("ok", false)) {
+            std::printf("[FAIL] IPC open_and_select(new_tab=true) failed: %s\n", newSelRespStr.c_str());
+            return 1;
+        }
+        bool newTabSelDone = PumpUntil(10000, [&]() {
+            return win.TabCount() == tabsBeforeNewSel + 1 &&
+                   win.ActiveTab() &&
+                   win.ActiveTab()->HasCompletedNavigation() &&
+                   PathsEqualInsensitive(win.ActiveTab()->CurrentFileSystemPath(), testDir.wstring()) &&
+                   win.ActiveTab()->SelectedItemName() == L"alpha.txt";
+        });
+        if (!newTabSelDone) {
+            std::printf("[FAIL] IPC open_and_select(new_tab=true) did not select alpha.txt (got '%ls')\n",
+                        win.ActiveTab() ? win.ActiveTab()->SelectedItemName().c_str() : L"");
+            return 1;
+        }
+        std::printf("[PASS] IPC open_and_select(new_tab=true) selected alpha.txt\n");
+
+        // 4c. open_and_select with new_tab=false on the same already-open tab targeting betaFile
+        std::string sameDirSelRespStr;
+        bool sameDirSelOk = false;
+        const std::string sameDirSelReq = nlohmann::json({
+            {"cmd", "open_and_select"},
+            {"path", WideToUtf8(betaFile.wstring())},
+            {"new_tab", false},
+            {"activate", true},
+        }).dump();
+        RunWithPumpedUi([&]() {
+            sameDirSelOk = etab::IpcServer::SendCommandToPipe(pipeName, sameDirSelReq, &sameDirSelRespStr);
+        });
+        if (!sameDirSelOk || !nlohmann::json::parse(sameDirSelRespStr).value("ok", false)) {
+            std::printf("[FAIL] IPC open_and_select(same dir) failed: %s\n", sameDirSelRespStr.c_str());
+            return 1;
+        }
+        bool sameDirSelected = PumpUntil(5000, [&]() {
+            return win.ActiveTab() && win.ActiveTab()->SelectedItemName() == L"beta_target.txt";
+        });
+        if (!sameDirSelected) {
+            std::printf("[FAIL] IPC open_and_select(same dir) did not select beta_target.txt\n");
+            return 1;
+        }
+
+        // 4d. Ctrl+Shift+C (CopySelectedPathsOrCurrentFolder) with selected file
+        if (!win.CopySelectedPathsOrCurrentFolder()) {
+            std::printf("[FAIL] CopySelectedPathsOrCurrentFolder (selected file) returned false\n");
+            return 1;
+        }
+        const std::wstring clipSelected = ReadClipboardText();
+        if (!PathsEqualInsensitive(clipSelected, betaFile.wstring())) {
+            std::printf("[FAIL] Clipboard mismatch for selected file: got '%ls', expected '%ls'\n",
+                        clipSelected.c_str(), betaFile.c_str());
+            return 1;
+        }
+        std::printf("[PASS] CopySelectedPathsOrCurrentFolder copied selected file path\n");
+
+        // 4e. Navigate active tab to empty subDir (no selection) and copy current folder path
+        const uint32_t navBeforeEmpty = win.ActiveTab()->NavigationCompleteCount();
+        win.ActiveTab()->NavigateToPath(subDir.wstring());
+        bool emptyReady = PumpUntil(8000, [&]() {
+            return win.ActiveTab() &&
+                   win.ActiveTab()->NavigationCompleteCount() > navBeforeEmpty &&
+                   PathsEqualInsensitive(win.ActiveTab()->CurrentFileSystemPath(), subDir.wstring());
+        });
+        if (!emptyReady) {
+            std::printf("[FAIL] Failed to navigate to empty subDir for copy fallback test\n");
+            return 1;
+        }
+        PumpMessagesFor(100);
+        if (!win.CopySelectedPathsOrCurrentFolder()) {
+            std::printf("[FAIL] CopySelectedPathsOrCurrentFolder (folder fallback) returned false\n");
+            return 1;
+        }
+        const std::wstring clipFallback = ReadClipboardText();
+        if (!PathsEqualInsensitive(clipFallback, subDir.wstring())) {
+            std::printf("[FAIL] Clipboard mismatch for folder fallback: got '%ls', expected '%ls'\n",
+                        clipFallback.c_str(), subDir.c_str());
+            return 1;
+        }
+        std::printf("[PASS] CopySelectedPathsOrCurrentFolder fallback to current folder path verified\n");
 
         // 5. open_folder targeting specific tab_id
         std::string tab0RespStr;

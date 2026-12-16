@@ -44,6 +44,7 @@ public:
 
     size_t OpenNewTab(PCIDLIST_ABSOLUTE pidl = nullptr, bool activate = true, bool pinned = false);
     size_t OpenNewTabPath(std::wstring_view path, bool activate = true, bool pinned = false);
+    size_t OpenNewTabAndSelectFile(std::wstring_view filePath, bool activate = true);
     bool SwitchToTab(size_t index);
     bool CloseTab(size_t index);
     bool ReopenClosedTab();
@@ -53,6 +54,7 @@ public:
     void CloseOtherTabs(size_t keepIndex);
     void CloseTabsToRight(size_t index);
     bool CopyTabPath(size_t index) const;
+    bool CopySelectedPathsOrCurrentFolder() const;
 
     void ToggleBookmarkBar();
     void ToggleCurrentFolderBookmark();

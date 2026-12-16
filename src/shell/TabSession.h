@@ -77,6 +77,7 @@ public:
     PCIDLIST_ABSOLUTE CurrentPidl() const noexcept { return m_currentPidl.get(); }
     std::wstring CurrentFileSystemPath() const;
     std::wstring SelectedItemName() const;
+    std::vector<std::wstring> SelectedItemPaths() const;
     const std::wstring& Title() const noexcept { return m_title; }
     const std::wstring& AddressPath() const noexcept { return m_addressPath; }
     HICON Icon() const noexcept { return m_icon.get(); }

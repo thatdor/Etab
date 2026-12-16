@@ -25,6 +25,12 @@ std::wstring TrimQuotes(std::wstring s) {
     while (!s.empty() && (s.back() == L' ' || s.back() == L'\t')) s.pop_back();
     if (s.size() >= 2 && s.front() == L'"' && s.back() == L'"') {
         s = s.substr(1, s.size() - 2);
+    } else if (!s.empty() && s.back() == L'"' && s.front() != L'"') {
+        // Handle Windows CommandLineToArgvW \" escaping on trailing backslashes (e.g. "C:\").
+        s.pop_back();
+    }
+    if (s.size() == 2 && s[1] == L':') {
+        s.push_back(L'\\');
     }
     return s;
 }

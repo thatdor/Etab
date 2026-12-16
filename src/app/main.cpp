@@ -105,12 +105,7 @@ int WINAPI wWinMain(HINSTANCE /*hInstance*/, HINSTANCE /*hPrevInstance*/, PWSTR 
 
         if (!args.path.empty()) {
             if (args.selectMode) {
-                std::filesystem::path p(args.path);
-                etab::UniquePidl parentPidl = etab::ParsePathToPidl(p.parent_path().wstring());
-                const size_t idx = mainWindow.OpenNewTab(parentPidl.get(), true);
-                if (auto* t = mainWindow.TabAt(idx)) {
-                    t->NavigateAndSelectFile(args.path);
-                }
+                mainWindow.OpenNewTabAndSelectFile(args.path, true);
             } else {
                 mainWindow.OpenNewTabPath(args.path, true);
             }

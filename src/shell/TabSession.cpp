@@ -22,6 +22,14 @@ std::wstring NormalizeFsPath(std::wstring_view path) {
     return s;
 }
 
+std::wstring StripTrailingSlashForTarget(std::wstring_view path) {
+    std::wstring s(path);
+    while (s.size() > 3 && (s.back() == L'\\' || s.back() == L'/')) {
+        s.pop_back();
+    }
+    return s;
+}
+
 }  // namespace
 
 TabSession::TabSession(uint64_t id,
@@ -261,30 +269,58 @@ bool TabSession::NavigateToPath(std::wstring_view path) {
 
 bool TabSession::NavigateAndSelectFile(std::wstring_view filePath) {
     ClearPendingSelection();
-    if (filePath.empty()) {
+    const std::wstring cleanPath = StripTrailingSlashForTarget(filePath);
+    if (cleanPath.empty()) {
         return false;
     }
-    std::filesystem::path target(filePath);
+    std::filesystem::path target(cleanPath);
     std::filesystem::path parent = target.parent_path();
-    if (parent.empty()) {
-        return NavigateToPath(filePath);
-    }
-
-    if (m_initialized) {
-        const std::wstring curFs = CurrentFileSystemPath();
-        if (!curFs.empty() && NormalizeFsPath(curFs) == NormalizeFsPath(parent.wstring())) {
-            if (SelectFileInCurrentView(filePath)) {
-                return true;
-            }
-        }
+    if (parent.empty() || target.filename().empty() ||
+        NormalizeFsPath(parent.wstring()) == NormalizeFsPath(cleanPath)) {
+        return NavigateToPath(cleanPath);
     }
 
     UniquePidl parentPidl = ParsePathToPidl(parent.wstring());
     if (!parentPidl) {
         return false;
     }
-    m_pendingSelectFilePath = std::wstring(filePath);
+
+    if (!m_initialized) {
+        m_currentPidl = std::move(parentPidl);
+        RefreshMetadataFromPidl(m_currentPidl.get());
+        if (m_history.empty()) {
+            m_history.push_back(TabHistoryItem{
+                .pidl = ClonePidl(m_currentPidl.get()),
+                .title = m_title,
+                .path = m_addressPath,
+            });
+            m_historyIndex = 0;
+        } else if (m_historyIndex >= 0 && static_cast<size_t>(m_historyIndex) < m_history.size()) {
+            m_history[static_cast<size_t>(m_historyIndex)].pidl = ClonePidl(m_currentPidl.get());
+            m_history[static_cast<size_t>(m_historyIndex)].title = m_title;
+            m_history[static_cast<size_t>(m_historyIndex)].path = m_addressPath;
+        }
+        m_pendingSelectFilePath = cleanPath;
+        m_pendingSelectRetries = 0;
+        m_pendingSelectEdit = false;
+        if (m_onStateChanged) {
+            m_onStateChanged(*this);
+        }
+        return true;
+    }
+
+    const std::wstring curFs = CurrentFileSystemPath();
+    if (!curFs.empty() && NormalizeFsPath(curFs) == NormalizeFsPath(parent.wstring())) {
+        m_pendingSelectFilePath = cleanPath;
+        m_pendingSelectRetries = 0;
+        m_pendingSelectEdit = false;
+        TryApplyPendingSelection();
+        return true;
+    }
+
+    m_pendingSelectFilePath = cleanPath;
     m_pendingSelectRetries = 0;
+    m_pendingSelectEdit = false;
     if (!NavigateToPidl(parentPidl.get())) {
         ClearPendingSelection();
         return false;
@@ -296,17 +332,45 @@ bool TabSession::SelectFileInCurrentView(std::wstring_view filePath, bool beginE
     if (!m_browser || filePath.empty()) {
         return false;
     }
-    UniquePidl fullPidl = ParsePathToPidl(filePath);
-    if (!fullPidl) {
-        return false;
-    }
-    PCUITEMID_CHILD childPidl = ILFindLastID(fullPidl.get());
-    if (!childPidl) {
-        return false;
-    }
 
     wil::com_ptr<IFolderView2> folderView;
     if (FAILED(m_browser->GetCurrentView(IID_PPV_ARGS(&folderView))) || !folderView) {
+        return false;
+    }
+
+    const std::wstring cleanPath = StripTrailingSlashForTarget(filePath);
+    std::wstring name = std::filesystem::path(cleanPath).filename().wstring();
+
+    UniquePidl relPidl;
+    wil::com_ptr<IShellFolder> shellFolder;
+    if (!name.empty() &&
+        SUCCEEDED(folderView->GetFolder(IID_PPV_ARGS(&shellFolder))) &&
+        shellFolder) {
+        PIDLIST_RELATIVE rawRel = nullptr;
+        if (SUCCEEDED(shellFolder->ParseDisplayName(
+                nullptr,
+                nullptr,
+                name.data(),
+                nullptr,
+                &rawRel,
+                nullptr)) &&
+            rawRel) {
+            relPidl.reset(rawRel);
+        }
+    }
+
+    UniquePidl fullPidl;
+    PCUITEMID_CHILD childPidl = nullptr;
+    if (relPidl) {
+        childPidl = ILFindLastID(relPidl.get());
+    } else {
+        fullPidl = ParsePathToPidl(cleanPath);
+        if (!fullPidl) {
+            return false;
+        }
+        childPidl = ILFindLastID(fullPidl.get());
+    }
+    if (!childPidl) {
         return false;
     }
 
@@ -545,6 +609,7 @@ void TabSession::OnNavigationComplete(PCIDLIST_ABSOLUTE pidl) {
 
     ++m_navCompleteCount;
     if (!m_pendingSelectFilePath.empty()) {
+        m_pendingSelectRetries = 0;
         TryApplyPendingSelection();
     }
     if (m_onStateChanged) {
@@ -577,16 +642,19 @@ void TabSession::TryApplyPendingSelection() {
     }
 
     const std::wstring targetName =
-        std::filesystem::path(m_pendingSelectFilePath).filename().wstring();
+        std::filesystem::path(StripTrailingSlashForTarget(m_pendingSelectFilePath)).filename().wstring();
     SelectFileInCurrentView(m_pendingSelectFilePath, m_pendingSelectEdit);
 
     const std::wstring selected = SelectedItemName();
     if (!selected.empty() && _wcsicmp(selected.c_str(), targetName.c_str()) == 0) {
+        if (!m_pendingSelectEdit) {
+            FocusView();
+        }
         ClearPendingSelection();
         return;
     }
 
-    if (m_containerHwnd && IsWindow(m_containerHwnd) && m_pendingSelectRetries < 50) {
+    if (m_containerHwnd && IsWindow(m_containerHwnd) && m_pendingSelectRetries < 160) {
         ++m_pendingSelectRetries;
         SetTimer(m_containerHwnd, kPendingSelectTimerId, 30, nullptr);
     } else {
@@ -629,6 +697,46 @@ std::wstring TabSession::SelectedItemName() const {
         return std::wstring(name.get());
     }
     return {};
+}
+
+std::vector<std::wstring> TabSession::SelectedItemPaths() const {
+    std::vector<std::wstring> result;
+    if (!m_browser) {
+        return result;
+    }
+    wil::com_ptr<IFolderView2> folderView;
+    if (FAILED(m_browser->GetCurrentView(IID_PPV_ARGS(&folderView))) || !folderView) {
+        return result;
+    }
+    wil::com_ptr<IShellItemArray> items;
+    if (FAILED(folderView->GetSelection(FALSE, &items)) || !items) {
+        return result;
+    }
+    DWORD count = 0;
+    if (FAILED(items->GetCount(&count)) || count == 0) {
+        return result;
+    }
+
+    result.reserve(count);
+    for (DWORD i = 0; i < count; ++i) {
+        wil::com_ptr<IShellItem> item;
+        if (FAILED(items->GetItemAt(i, &item)) || !item) {
+            continue;
+        }
+        wil::unique_cotaskmem_string path;
+        if (SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &path)) && path && path.get()[0] != L'\0') {
+            result.emplace_back(path.get());
+            continue;
+        }
+        if (SUCCEEDED(item->GetDisplayName(SIGDN_DESKTOPABSOLUTEPARSING, &path)) && path && path.get()[0] != L'\0') {
+            result.emplace_back(path.get());
+            continue;
+        }
+        if (SUCCEEDED(item->GetDisplayName(SIGDN_NORMALDISPLAY, &path)) && path && path.get()[0] != L'\0') {
+            result.emplace_back(path.get());
+        }
+    }
+    return result;
 }
 
 void TabSession::RefreshMetadataFromPidl(PCIDLIST_ABSOLUTE pidl) {

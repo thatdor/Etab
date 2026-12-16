@@ -101,6 +101,43 @@ std::wstring EscapeMenuLabel(const std::wstring& text) {
     return out;
 }
 
+bool CopyTextToClipboard(HWND owner, const std::wstring& text) {
+    if (text.empty()) {
+        return false;
+    }
+    bool opened = false;
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        if (OpenClipboard(owner)) {
+            opened = true;
+            break;
+        }
+        Sleep(10);
+    }
+    if (!opened) {
+        return false;
+    }
+
+    EmptyClipboard();
+    const size_t bytes = (text.size() + 1) * sizeof(wchar_t);
+    HGLOBAL hMem = GlobalAlloc(GMEM_MOVEABLE, bytes);
+    bool ok = false;
+    if (hMem) {
+        void* ptr = GlobalLock(hMem);
+        if (ptr) {
+            memcpy(ptr, text.c_str(), bytes);
+            GlobalUnlock(hMem);
+            ok = (SetClipboardData(CF_UNICODETEXT, hMem) != nullptr);
+            if (!ok) {
+                GlobalFree(hMem);
+            }
+        } else {
+            GlobalFree(hMem);
+        }
+    }
+    CloseClipboard();
+    return ok;
+}
+
 }  // namespace
 
 MainWindow::MainWindow(AppConfig config, std::filesystem::path dataDir)
@@ -466,6 +503,36 @@ size_t MainWindow::OpenNewTabPath(std::wstring_view path, bool activate, bool pi
     return OpenNewTab(pidl.get(), activate, pinned);
 }
 
+size_t MainWindow::OpenNewTabAndSelectFile(std::wstring_view filePath, bool activate) {
+    std::wstring cleanPath(filePath);
+    while (cleanPath.size() > 3 && (cleanPath.back() == L'\\' || cleanPath.back() == L'/')) {
+        cleanPath.pop_back();
+    }
+    if (cleanPath.empty()) {
+        return OpenNewTab(nullptr, activate);
+    }
+
+    std::filesystem::path p(cleanPath);
+    std::filesystem::path parent = p.parent_path();
+    if (parent.empty() || p.filename().empty() ||
+        NormalizePathKey(parent.wstring()) == NormalizePathKey(cleanPath)) {
+        return OpenNewTabPath(cleanPath, activate);
+    }
+
+    UniquePidl parentPidl = ParsePathToPidl(parent.wstring());
+    const size_t insertPos = InsertTab(parentPidl.get(), false);
+    if (insertPos < m_tabs.size() && m_tabs[insertPos]) {
+        m_tabs[insertPos]->NavigateAndSelectFile(cleanPath);
+    }
+    if (activate || !m_activeIndex.has_value()) {
+        SwitchToTab(insertPos);
+    } else {
+        RefreshTabStrip();
+    }
+    ScheduleSessionSave();
+    return insertPos;
+}
+
 bool MainWindow::SwitchToTab(size_t index) {
     if (index >= m_tabs.size()) {
         return false;
@@ -693,25 +760,31 @@ bool MainWindow::CopyTabPath(size_t index) const {
     if (!tab || tab->AddressPath().empty()) {
         return false;
     }
-    const std::wstring& path = tab->AddressPath();
-    if (!OpenClipboard(m_hwnd)) {
+    return CopyTextToClipboard(m_hwnd, tab->AddressPath());
+}
+
+bool MainWindow::CopySelectedPathsOrCurrentFolder() const {
+    const TabSession* active = ActiveTab();
+    if (!active) {
         return false;
     }
-    EmptyClipboard();
-    const size_t bytes = (path.size() + 1) * sizeof(wchar_t);
-    HGLOBAL hMem = GlobalAlloc(GMEM_MOVEABLE, bytes);
-    if (hMem) {
-        void* ptr = GlobalLock(hMem);
-        if (ptr) {
-            memcpy(ptr, path.c_str(), bytes);
-            GlobalUnlock(hMem);
-            SetClipboardData(CF_UNICODETEXT, hMem);
-        } else {
-            GlobalFree(hMem);
+
+    const std::vector<std::wstring> selected = active->SelectedItemPaths();
+    if (!selected.empty()) {
+        std::wstring joined;
+        for (size_t i = 0; i < selected.size(); ++i) {
+            if (i > 0) {
+                joined += L"\r\n";
+            }
+            joined += selected[i];
         }
+        return CopyTextToClipboard(m_hwnd, joined);
     }
-    CloseClipboard();
-    return true;
+
+    if (!active->AddressPath().empty()) {
+        return CopyTextToClipboard(m_hwnd, active->AddressPath());
+    }
+    return false;
 }
 
 void MainWindow::ToggleBookmarkBar() {
@@ -1473,14 +1546,8 @@ std::string MainWindow::HandleIpcJson(const std::string& requestJson) {
             }
 
             if (newTab || m_tabs.empty()) {
-                std::filesystem::path p(path);
-                std::wstring parent = p.parent_path().wstring();
-                UniquePidl parentPidl = parent.empty() ? nullptr : ParsePathToPidl(parent);
-                const size_t idx = OpenNewTab(parentPidl.get(), activate);
-                bool ok = false;
-                if (idx < m_tabs.size() && m_tabs[idx]) {
-                    ok = m_tabs[idx]->NavigateAndSelectFile(path);
-                }
+                const size_t idx = OpenNewTabAndSelectFile(path, activate);
+                const bool ok = (idx < m_tabs.size());
                 if (activate) {
                     BringToForeground();
                 }
@@ -1624,6 +1691,10 @@ bool MainWindow::HandleAppShortcut(const MSG& msg) {
         }
         if (vk == 'N' && shift) {
             CreateNewFolderInActiveTab();
+            return true;
+        }
+        if (vk == 'C' && shift) {
+            CopySelectedPathsOrCurrentFolder();
             return true;
         }
         if ((vk == 'W' || vk == VK_F4) && !shift) {
