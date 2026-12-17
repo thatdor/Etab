@@ -1,5 +1,8 @@
 #include "ui/SettingsDialog.h"
 
+#include "app/I18n.h"
+#include "ui/Theme.h"
+
 #include <wil/resource.h>
 
 #include <algorithm>
@@ -14,20 +17,29 @@ constexpr int kIdOk = 2001;
 constexpr int kIdCancel = 2002;
 constexpr int kIdChkBookmarkBar = 2010;
 constexpr int kIdChkStatusBar = 2011;
-constexpr int kIdChkDblGoUp = 2012;
-constexpr int kIdChkDblTabNew = 2013;
-constexpr int kIdChkRestoreSession = 2014;
-constexpr int kIdChkCloseMidClick = 2015;
+constexpr int kIdChkNavPane = 2012;
+constexpr int kIdChkPreviewPane = 2013;
+constexpr int kIdChkDetailsPane = 2014;
+constexpr int kIdChkDblGoUp = 2015;
+constexpr int kIdChkDblTabNew = 2016;
+constexpr int kIdChkRestoreSession = 2017;
+constexpr int kIdChkCloseMidClick = 2018;
+constexpr int kIdChkCloseToTray = 2019;
 constexpr int kIdEditBmWidth = 2020;
 constexpr int kIdComboClipMode = 2021;
 constexpr int kIdEditMaxLive = 2022;
 constexpr int kIdEditDefaultPath = 2023;
+constexpr int kIdComboTheme = 2024;
+constexpr int kIdComboLang = 2025;
+constexpr int kIdComboCloseLastTab = 2026;
 constexpr int kIdChkTakeover = 2030;
 constexpr int kIdChkWinE = 2031;
+constexpr int kIdChkStartWithWin = 2032;
 
 struct SettingsState {
     AppConfig cfg;
     bool folderTakeover = false;
+    bool startWithWindows = false;
     bool accepted = false;
     bool done = false;
 
@@ -37,16 +49,24 @@ struct SettingsState {
 
     HWND chkBookmarkBar = nullptr;
     HWND chkStatusBar = nullptr;
+    HWND chkNavPane = nullptr;
+    HWND chkPreviewPane = nullptr;
+    HWND chkDetailsPane = nullptr;
     HWND chkDblGoUp = nullptr;
     HWND chkDblTabNew = nullptr;
     HWND chkRestoreSession = nullptr;
     HWND chkCloseMidClick = nullptr;
+    HWND chkCloseToTray = nullptr;
     HWND editBmWidth = nullptr;
     HWND comboClipMode = nullptr;
     HWND editMaxLive = nullptr;
     HWND editDefaultPath = nullptr;
+    HWND comboTheme = nullptr;
+    HWND comboLang = nullptr;
+    HWND comboCloseLastTab = nullptr;
     HWND chkTakeover = nullptr;
     HWND chkWinE = nullptr;
+    HWND chkStartWithWin = nullptr;
 };
 
 int ScaleDip(int dip, UINT dpi) {
@@ -95,20 +115,45 @@ LRESULT CALLBACK SettingsDlgWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
             };
             st->cfg.show_bookmark_bar = isChecked(st->chkBookmarkBar);
             st->cfg.show_status_bar = isChecked(st->chkStatusBar);
+            st->cfg.show_nav_pane = isChecked(st->chkNavPane);
+            st->cfg.show_preview_pane = isChecked(st->chkPreviewPane);
+            st->cfg.show_details_pane = isChecked(st->chkDetailsPane);
             st->cfg.double_click_blank_go_up = isChecked(st->chkDblGoUp);
             st->cfg.double_click_tabbar_new_tab = isChecked(st->chkDblTabNew);
             st->cfg.restore_last_session = isChecked(st->chkRestoreSession);
             st->cfg.close_menu_on_middle_click = isChecked(st->chkCloseMidClick);
+            st->cfg.close_to_tray = isChecked(st->chkCloseToTray);
 
             st->cfg.bookmark_max_width_dip = std::clamp(
                 ParseIntOr(GetCtrlText(st->editBmWidth), st->cfg.bookmark_max_width_dip),
                 40,
                 400);
 
-            const LRESULT sel = st->comboClipMode
-                                    ? SendMessageW(st->comboClipMode, CB_GETCURSEL, 0, 0)
-                                    : 0;
-            st->cfg.bookmark_clip_mode = (sel == 1) ? BookmarkClipMode::Right : BookmarkClipMode::Left;
+            const LRESULT clipSel = st->comboClipMode
+                                        ? SendMessageW(st->comboClipMode, CB_GETCURSEL, 0, 0)
+                                        : 0;
+            st->cfg.bookmark_clip_mode = (clipSel == 1) ? BookmarkClipMode::Right : BookmarkClipMode::Left;
+
+            const LRESULT themeSel = st->comboTheme
+                                         ? SendMessageW(st->comboTheme, CB_GETCURSEL, 0, 0)
+                                         : 0;
+            if (themeSel == 1) st->cfg.theme_mode = ThemeMode::Light;
+            else if (themeSel == 2) st->cfg.theme_mode = ThemeMode::Dark;
+            else st->cfg.theme_mode = ThemeMode::System;
+
+            const LRESULT langSel = st->comboLang
+                                        ? SendMessageW(st->comboLang, CB_GETCURSEL, 0, 0)
+                                        : 0;
+            if (langSel == 1) st->cfg.language = AppLanguage::ZhCn;
+            else if (langSel == 2) st->cfg.language = AppLanguage::EnUs;
+            else st->cfg.language = AppLanguage::Auto;
+
+            const LRESULT closeTabSel = st->comboCloseLastTab
+                                            ? SendMessageW(st->comboCloseLastTab, CB_GETCURSEL, 0, 0)
+                                            : 0;
+            if (closeTabSel == 1) st->cfg.close_last_tab_behavior = CloseLastTabBehavior::OpenDefaultTab;
+            else if (closeTabSel == 2) st->cfg.close_last_tab_behavior = CloseLastTabBehavior::MinimizeToTray;
+            else st->cfg.close_last_tab_behavior = CloseLastTabBehavior::Exit;
 
             st->cfg.max_live_tabs = std::max(
                 0,
@@ -117,6 +162,8 @@ LRESULT CALLBACK SettingsDlgWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
 
             st->folderTakeover = isChecked(st->chkTakeover);
             st->cfg.intercept_win_e = isChecked(st->chkWinE);
+            st->startWithWindows = isChecked(st->chkStartWithWin);
+            st->cfg.start_with_windows = st->startWithWindows;
 
             st->accepted = true;
             st->done = true;
@@ -168,13 +215,15 @@ void EnsureSettingsClassRegistered(HINSTANCE hInst) {
 std::optional<SettingsDialogResult> ShowSettingsDialog(
     HWND owner,
     const AppConfig& currentConfig,
-    bool currentFolderTakeover) {
+    bool currentFolderTakeover,
+    bool currentStartWithWindows) {
     const HINSTANCE hInst = GetModuleHandleW(nullptr);
     EnsureSettingsClassRegistered(hInst);
 
     SettingsState st;
     st.cfg = currentConfig;
     st.folderTakeover = currentFolderTakeover;
+    st.startWithWindows = currentStartWithWindows;
     st.dpi = (owner && IsWindow(owner)) ? GetDpiForWindow(owner) : 96;
     if (st.dpi == 0) st.dpi = 96;
 
@@ -186,8 +235,8 @@ std::optional<SettingsDialogResult> ShowSettingsDialog(
     wcscpy_s(lf.lfFaceName, L"Segoe UI");
     st.font.reset(CreateFontIndirectW(&lf));
 
-    const int clientW = ScaleDip(460, st.dpi);
-    const int clientH = ScaleDip(408, st.dpi);
+    const int clientW = ScaleDip(520, st.dpi);
+    const int clientH = ScaleDip(590, st.dpi);
     const DWORD style = WS_POPUP | WS_CAPTION | WS_SYSMENU;
     const DWORD exStyle = WS_EX_DLGMODALFRAME;
 
@@ -208,7 +257,7 @@ std::optional<SettingsDialogResult> ShowSettingsDialog(
     HWND dlg = CreateWindowExW(
         exStyle,
         kSettingsDlgClassName,
-        L"Etab 设置",
+        Tr(L"Etab 设置", L"Etab Settings"),
         style,
         x,
         y,
@@ -221,6 +270,7 @@ std::optional<SettingsDialogResult> ShowSettingsDialog(
     if (!dlg) {
         return std::nullopt;
     }
+    ApplyWindowDarkMode(dlg, ResolveDarkMode(currentConfig.theme_mode));
 
     auto makeCtrl = [&](const wchar_t* cls,
                         const wchar_t* text,
@@ -252,9 +302,10 @@ std::optional<SettingsDialogResult> ShowSettingsDialog(
 
     const int pad = ScaleDip(16, st.dpi);
     const int fullW = clientW - pad * 2;
+    const int halfW = (fullW - ScaleDip(8, st.dpi)) / 2;
     const int chkH = ScaleDip(22, st.dpi);
-    const int rowGap = ScaleDip(4, st.dpi);
-    const int labelW = ScaleDip(210, st.dpi);
+    const int rowGap = ScaleDip(3, st.dpi);
+    const int labelW = ScaleDip(230, st.dpi);
     const int ctrlW = fullW - labelW - ScaleDip(8, st.dpi);
     const int editH = ScaleDip(24, st.dpi);
     int yPos = pad;
@@ -268,17 +319,79 @@ std::optional<SettingsDialogResult> ShowSettingsDialog(
         return h;
     };
 
-    st.chkBookmarkBar = addCheck(L"显示书签栏 (Ctrl+Shift+B)", kIdChkBookmarkBar, st.cfg.show_bookmark_bar);
-    st.chkStatusBar = addCheck(L"显示底部状态栏 (新标签生效)", kIdChkStatusBar, st.cfg.show_status_bar);
-    st.chkDblGoUp = addCheck(L"双击文件区空白处返回上一级", kIdChkDblGoUp, st.cfg.double_click_blank_go_up);
-    st.chkDblTabNew = addCheck(L"双击标签栏空白处新建标签", kIdChkDblTabNew, st.cfg.double_click_tabbar_new_tab);
-    st.chkRestoreSession = addCheck(L"启动时自动恢复上次会话", kIdChkRestoreSession, st.cfg.restore_last_session);
-    st.chkCloseMidClick = addCheck(L"中键点击嵌套书签后自动关闭菜单", kIdChkCloseMidClick, st.cfg.close_menu_on_middle_click);
+    // 2x2 grid for view panes
+    st.chkBookmarkBar = makeCtrl(L"BUTTON", Tr(L"显示书签栏 (Ctrl+Shift+B)", L"Bookmark Bar (Ctrl+Shift+B)"),
+                                 WS_TABSTOP | BS_AUTOCHECKBOX, 0, pad, yPos, halfW, chkH, kIdChkBookmarkBar);
+    if (st.cfg.show_bookmark_bar) SendMessageW(st.chkBookmarkBar, BM_SETCHECK, BST_CHECKED, 0);
+    st.chkStatusBar = makeCtrl(L"BUTTON", Tr(L"显示底部状态栏", L"Status Bar"),
+                               WS_TABSTOP | BS_AUTOCHECKBOX, 0, pad + halfW + ScaleDip(8, st.dpi), yPos, halfW, chkH, kIdChkStatusBar);
+    if (st.cfg.show_status_bar) SendMessageW(st.chkStatusBar, BM_SETCHECK, BST_CHECKED, 0);
+    yPos += chkH + rowGap;
 
-    yPos += ScaleDip(6, st.dpi);
+    st.chkNavPane = makeCtrl(L"BUTTON", Tr(L"左侧导航窗格 (Ctrl+Shift+E)", L"Navigation Pane (Ctrl+Shift+E)"),
+                             WS_TABSTOP | BS_AUTOCHECKBOX, 0, pad, yPos, halfW, chkH, kIdChkNavPane);
+    if (st.cfg.show_nav_pane) SendMessageW(st.chkNavPane, BM_SETCHECK, BST_CHECKED, 0);
+    st.chkPreviewPane = makeCtrl(L"BUTTON", Tr(L"预览窗格 (Alt+P)", L"Preview Pane (Alt+P)"),
+                                 WS_TABSTOP | BS_AUTOCHECKBOX, 0, pad + halfW + ScaleDip(8, st.dpi), yPos, halfW, chkH, kIdChkPreviewPane);
+    if (st.cfg.show_preview_pane) SendMessageW(st.chkPreviewPane, BM_SETCHECK, BST_CHECKED, 0);
+    yPos += chkH + rowGap;
+
+    st.chkDetailsPane = addCheck(Tr(L"详细信息窗格 (Alt+Shift+P)", L"Details Pane (Alt+Shift+P)"), kIdChkDetailsPane, st.cfg.show_details_pane);
+    st.chkDblGoUp = addCheck(Tr(L"双击文件区空白处返回上一级", L"Double-click blank area to go up"), kIdChkDblGoUp, st.cfg.double_click_blank_go_up);
+    st.chkDblTabNew = addCheck(Tr(L"双击标签栏空白处新建标签", L"Double-click tab strip for new tab"), kIdChkDblTabNew, st.cfg.double_click_tabbar_new_tab);
+    st.chkRestoreSession = addCheck(Tr(L"启动时自动恢复上次会话", L"Restore last session on startup"), kIdChkRestoreSession, st.cfg.restore_last_session);
+    st.chkCloseMidClick = addCheck(Tr(L"中键点击嵌套书签后自动关闭菜单", L"Close bookmark menu after middle-click"), kIdChkCloseMidClick, st.cfg.close_menu_on_middle_click);
+    st.chkCloseToTray = addCheck(Tr(L"关闭主窗口时最小化到系统托盘", L"Minimize to system tray on close"), kIdChkCloseToTray, st.cfg.close_to_tray);
+
+    yPos += ScaleDip(4, st.dpi);
+
+    auto addComboRow = [&](const wchar_t* label, int id) -> HWND {
+        makeCtrl(L"STATIC", label, SS_CENTERIMAGE, 0, pad, yPos, labelW, editH, 0);
+        HWND cb = makeCtrl(L"COMBOBOX", L"", WS_TABSTOP | CBS_DROPDOWNLIST, 0,
+                           pad + labelW + ScaleDip(8, st.dpi), yPos, ctrlW, ScaleDip(120, st.dpi), id);
+        yPos += editH + ScaleDip(6, st.dpi);
+        return cb;
+    };
+
+    // Theme mode
+    st.comboTheme = addComboRow(Tr(L"外观主题：", L"Theme Mode:"), kIdComboTheme);
+    if (st.comboTheme) {
+        SendMessageW(st.comboTheme, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(Tr(L"跟随系统", L"System")));
+        SendMessageW(st.comboTheme, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(Tr(L"浅色模式", L"Light")));
+        SendMessageW(st.comboTheme, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(Tr(L"深色模式", L"Dark")));
+        int sel = 0;
+        if (st.cfg.theme_mode == ThemeMode::Light) sel = 1;
+        else if (st.cfg.theme_mode == ThemeMode::Dark) sel = 2;
+        SendMessageW(st.comboTheme, CB_SETCURSEL, sel, 0);
+    }
+
+    // Language
+    st.comboLang = addComboRow(Tr(L"界面语言：", L"Language:"), kIdComboLang);
+    if (st.comboLang) {
+        SendMessageW(st.comboLang, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(Tr(L"自动跟随系统", L"Auto")));
+        SendMessageW(st.comboLang, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"简体中文"));
+        SendMessageW(st.comboLang, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"English"));
+        int sel = 0;
+        if (st.cfg.language == AppLanguage::ZhCn) sel = 1;
+        else if (st.cfg.language == AppLanguage::EnUs) sel = 2;
+        SendMessageW(st.comboLang, CB_SETCURSEL, sel, 0);
+    }
+
+    // Close last tab behavior
+    st.comboCloseLastTab = addComboRow(Tr(L"关闭最后一个标签页时：", L"When closing last tab:"), kIdComboCloseLastTab);
+    if (st.comboCloseLastTab) {
+        SendMessageW(st.comboCloseLastTab, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(Tr(L"退出 / 关闭窗口", L"Exit / Close window")));
+        SendMessageW(st.comboCloseLastTab, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(Tr(L"打开默认主页", L"Open default tab")));
+        SendMessageW(st.comboCloseLastTab, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(Tr(L"最小化到托盘", L"Minimize to tray")));
+        int sel = 0;
+        if (st.cfg.close_last_tab_behavior == CloseLastTabBehavior::OpenDefaultTab) sel = 1;
+        else if (st.cfg.close_last_tab_behavior == CloseLastTabBehavior::MinimizeToTray) sel = 2;
+        SendMessageW(st.comboCloseLastTab, CB_SETCURSEL, sel, 0);
+    }
 
     // Bookmark max width
-    makeCtrl(L"STATIC", L"书签项最大宽度 (40-400 px)：", SS_CENTERIMAGE, 0, pad, yPos, labelW, editH, 0);
+    makeCtrl(L"STATIC", Tr(L"书签项最大宽度 (40-400 px)：", L"Bookmark max width (40-400 px):"),
+             SS_CENTERIMAGE, 0, pad, yPos, labelW, editH, 0);
     st.editBmWidth = makeCtrl(
         L"EDIT",
         std::to_wstring(st.cfg.bookmark_max_width_dip).c_str(),
@@ -289,33 +402,23 @@ std::optional<SettingsDialogResult> ShowSettingsDialog(
         ctrlW,
         editH,
         kIdEditBmWidth);
-    yPos += editH + ScaleDip(8, st.dpi);
+    yPos += editH + ScaleDip(6, st.dpi);
 
-    // Bookmark clip mode (Left or Right, no ellipsis)
-    makeCtrl(L"STATIC", L"书签超宽裁切显示方式：", SS_CENTERIMAGE, 0, pad, yPos, labelW, editH, 0);
-    st.comboClipMode = makeCtrl(
-        L"COMBOBOX",
-        L"",
-        WS_TABSTOP | CBS_DROPDOWNLIST,
-        0,
-        pad + labelW + ScaleDip(8, st.dpi),
-        yPos,
-        ctrlW,
-        ScaleDip(120, st.dpi),
-        kIdComboClipMode);
+    // Bookmark clip mode
+    st.comboClipMode = addComboRow(Tr(L"书签超宽裁切显示方式：", L"Bookmark overflow clip:"), kIdComboClipMode);
     if (st.comboClipMode) {
-        SendMessageW(st.comboClipMode, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"显示最左侧 (裁切右侧)"));
-        SendMessageW(st.comboClipMode, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"显示最右侧 (裁切左侧)"));
+        SendMessageW(st.comboClipMode, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(Tr(L"显示最左侧 (裁切右侧)", L"Show Left (Clip Right)")));
+        SendMessageW(st.comboClipMode, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(Tr(L"显示最右侧 (裁切左侧)", L"Show Right (Clip Left)")));
         SendMessageW(
             st.comboClipMode,
             CB_SETCURSEL,
             st.cfg.bookmark_clip_mode == BookmarkClipMode::Right ? 1 : 0,
             0);
     }
-    yPos += editH + ScaleDip(8, st.dpi);
 
     // Max live tabs
-    makeCtrl(L"STATIC", L"最大活跃标签数 (0=不休眠)：", SS_CENTERIMAGE, 0, pad, yPos, labelW, editH, 0);
+    makeCtrl(L"STATIC", Tr(L"最大活跃标签数 (0=不休眠)：", L"Max live tabs (0=never hibernate):"),
+             SS_CENTERIMAGE, 0, pad, yPos, labelW, editH, 0);
     st.editMaxLive = makeCtrl(
         L"EDIT",
         std::to_wstring(st.cfg.max_live_tabs).c_str(),
@@ -326,10 +429,11 @@ std::optional<SettingsDialogResult> ShowSettingsDialog(
         ctrlW,
         editH,
         kIdEditMaxLive);
-    yPos += editH + ScaleDip(8, st.dpi);
+    yPos += editH + ScaleDip(6, st.dpi);
 
     // Default path
-    makeCtrl(L"STATIC", L"新建标签默认路径 (空=此电脑)：", SS_CENTERIMAGE, 0, pad, yPos, labelW, editH, 0);
+    makeCtrl(L"STATIC", Tr(L"新建标签默认路径 (空=此电脑)：", L"Default new tab path (empty=This PC):"),
+             SS_CENTERIMAGE, 0, pad, yPos, labelW, editH, 0);
     st.editDefaultPath = makeCtrl(
         L"EDIT",
         st.cfg.default_path.c_str(),
@@ -340,18 +444,22 @@ std::optional<SettingsDialogResult> ShowSettingsDialog(
         ctrlW,
         editH,
         kIdEditDefaultPath);
-    yPos += editH + ScaleDip(10, st.dpi);
+    yPos += editH + ScaleDip(8, st.dpi);
 
-    st.chkTakeover = addCheck(L"[可选] 接管默认文件夹打开 (仅当前用户 HKCU)", kIdChkTakeover, st.folderTakeover);
-    st.chkWinE = addCheck(L"[可选] 接管 Win+E 快捷键", kIdChkWinE, st.cfg.intercept_win_e);
+    st.chkTakeover = addCheck(Tr(L"[可选] 接管默认文件夹打开 (仅当前用户 HKCU)", L"[Optional] Take over default folder open (HKCU)"),
+                              kIdChkTakeover, st.folderTakeover);
+    st.chkWinE = addCheck(Tr(L"[可选] 接管 Win+E 快捷键", L"[Optional] Intercept Win+E shortcut"),
+                          kIdChkWinE, st.cfg.intercept_win_e);
+    st.chkStartWithWin = addCheck(Tr(L"[可选] 开机自动启动 (HKCU Run)", L"[Optional] Start with Windows (HKCU Run)"),
+                                  kIdChkStartWithWin, st.startWithWindows);
 
-    yPos += ScaleDip(8, st.dpi);
+    yPos += ScaleDip(6, st.dpi);
     const int btnW = ScaleDip(88, st.dpi);
     const int btnH = ScaleDip(28, st.dpi);
     const int btnGap = ScaleDip(8, st.dpi);
     makeCtrl(
         L"BUTTON",
-        L"保存",
+        Tr(L"保存", L"Save"),
         WS_TABSTOP | BS_DEFPUSHBUTTON,
         0,
         clientW - pad - btnW * 2 - btnGap,
@@ -361,7 +469,7 @@ std::optional<SettingsDialogResult> ShowSettingsDialog(
         kIdOk);
     makeCtrl(
         L"BUTTON",
-        L"取消",
+        Tr(L"取消", L"Cancel"),
         WS_TABSTOP | BS_PUSHBUTTON,
         0,
         clientW - pad - btnW,
@@ -409,6 +517,7 @@ std::optional<SettingsDialogResult> ShowSettingsDialog(
     return SettingsDialogResult{
         .config = std::move(st.cfg),
         .folderTakeoverEnabled = st.folderTakeover,
+        .startWithWindowsEnabled = st.startWithWindows,
     };
 }
 

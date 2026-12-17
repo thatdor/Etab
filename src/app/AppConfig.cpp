@@ -42,6 +42,60 @@ std::wstring Utf8ToWide(const std::string& utf8) {
     return wide;
 }
 
+const char* ThemeModeToStr(ThemeMode mode) noexcept {
+    switch (mode) {
+    case ThemeMode::Light:
+        return "light";
+    case ThemeMode::Dark:
+        return "dark";
+    case ThemeMode::System:
+    default:
+        return "system";
+    }
+}
+
+ThemeMode StrToThemeMode(const std::string& s) noexcept {
+    if (s == "light") return ThemeMode::Light;
+    if (s == "dark") return ThemeMode::Dark;
+    return ThemeMode::System;
+}
+
+const char* LanguageToStr(AppLanguage lang) noexcept {
+    switch (lang) {
+    case AppLanguage::ZhCn:
+        return "zh-cn";
+    case AppLanguage::EnUs:
+        return "en-us";
+    case AppLanguage::Auto:
+    default:
+        return "auto";
+    }
+}
+
+AppLanguage StrToLanguage(const std::string& s) noexcept {
+    if (s == "zh-cn") return AppLanguage::ZhCn;
+    if (s == "en-us") return AppLanguage::EnUs;
+    return AppLanguage::Auto;
+}
+
+const char* CloseLastTabToStr(CloseLastTabBehavior b) noexcept {
+    switch (b) {
+    case CloseLastTabBehavior::OpenDefaultTab:
+        return "default_tab";
+    case CloseLastTabBehavior::MinimizeToTray:
+        return "tray";
+    case CloseLastTabBehavior::Exit:
+    default:
+        return "exit";
+    }
+}
+
+CloseLastTabBehavior StrToCloseLastTab(const std::string& s) noexcept {
+    if (s == "default_tab") return CloseLastTabBehavior::OpenDefaultTab;
+    if (s == "tray") return CloseLastTabBehavior::MinimizeToTray;
+    return CloseLastTabBehavior::Exit;
+}
+
 }  // namespace
 
 AppConfig LoadAppConfig(const std::filesystem::path& path) {
@@ -112,6 +166,37 @@ AppConfig LoadAppConfig(const std::filesystem::path& path) {
         if (auto it = j.find("intercept_win_e"); it != j.end() && it->is_boolean()) {
             cfg.intercept_win_e = it->get<bool>();
         }
+        if (auto it = j.find("theme_mode"); it != j.end() && it->is_string()) {
+            cfg.theme_mode = StrToThemeMode(it->get<std::string>());
+        }
+        if (auto it = j.find("language"); it != j.end() && it->is_string()) {
+            cfg.language = StrToLanguage(it->get<std::string>());
+        }
+        if (auto it = j.find("show_nav_pane"); it != j.end() && it->is_boolean()) {
+            cfg.show_nav_pane = it->get<bool>();
+        }
+        if (auto it = j.find("show_preview_pane"); it != j.end() && it->is_boolean()) {
+            cfg.show_preview_pane = it->get<bool>();
+        }
+        if (auto it = j.find("show_details_pane"); it != j.end() && it->is_boolean()) {
+            cfg.show_details_pane = it->get<bool>();
+        }
+        if (auto it = j.find("close_to_tray"); it != j.end() && it->is_boolean()) {
+            cfg.close_to_tray = it->get<bool>();
+        }
+        if (auto it = j.find("close_last_tab_behavior"); it != j.end() && it->is_string()) {
+            cfg.close_last_tab_behavior = StrToCloseLastTab(it->get<std::string>());
+        }
+        if (auto it = j.find("start_with_windows"); it != j.end() && it->is_boolean()) {
+            cfg.start_with_windows = it->get<bool>();
+        }
+        if (auto it = j.find("address_aliases"); it != j.end() && it->is_object()) {
+            for (const auto& [k, v] : it->items()) {
+                if (!k.empty() && v.is_string()) {
+                    cfg.address_aliases.emplace_back(Utf8ToWide(k), Utf8ToWide(v.get<std::string>()));
+                }
+            }
+        }
     } catch (...) {
         return AppConfig{};
     }
@@ -120,6 +205,13 @@ AppConfig LoadAppConfig(const std::filesystem::path& path) {
 }
 
 bool SaveAppConfigAtomic(const std::filesystem::path& path, const AppConfig& cfg) {
+    nlohmann::json aliasesJson = nlohmann::json::object();
+    for (const auto& [k, v] : cfg.address_aliases) {
+        if (!k.empty() && !v.empty()) {
+            aliasesJson[WideToUtf8(k)] = WideToUtf8(v);
+        }
+    }
+
     nlohmann::json j = {
         {"default_path", WideToUtf8(cfg.default_path)},
         {"show_status_bar", cfg.show_status_bar},
@@ -135,6 +227,15 @@ bool SaveAppConfigAtomic(const std::filesystem::path& path, const AppConfig& cfg
         {"restore_last_session", cfg.restore_last_session},
         {"close_menu_on_middle_click", cfg.close_menu_on_middle_click},
         {"intercept_win_e", cfg.intercept_win_e},
+        {"theme_mode", ThemeModeToStr(cfg.theme_mode)},
+        {"language", LanguageToStr(cfg.language)},
+        {"show_nav_pane", cfg.show_nav_pane},
+        {"show_preview_pane", cfg.show_preview_pane},
+        {"show_details_pane", cfg.show_details_pane},
+        {"close_to_tray", cfg.close_to_tray},
+        {"close_last_tab_behavior", CloseLastTabToStr(cfg.close_last_tab_behavior)},
+        {"start_with_windows", cfg.start_with_windows},
+        {"address_aliases", std::move(aliasesJson)},
     };
     const std::string data = j.dump(2) + "\n";
 

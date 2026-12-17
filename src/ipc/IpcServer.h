@@ -1,10 +1,12 @@
 #pragma once
 
 #include <windows.h>
+#include <wil/resource.h>
 
 #include <atomic>
 #include <deque>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -24,7 +26,8 @@ public:
     bool Start(HWND dispatchHwnd,
                UINT dispatchMsg,
                bool enableSingleInstancePipe,
-               RequestHandler handler);
+               RequestHandler handler,
+               DWORD dispatchTimeoutMs = 5000);
     void Stop();
 
     // Called from UI thread when dispatchMsg arrives.
@@ -46,7 +49,7 @@ private:
     struct PendingRequest {
         std::string requestJson;
         std::string responseJson;
-        HANDLE doneEvent = nullptr;
+        wil::unique_event doneEvent;
     };
 
     void PipeListenerLoop(std::wstring pipeName);
@@ -55,6 +58,7 @@ private:
     HWND m_dispatchHwnd = nullptr;
     UINT m_dispatchMsg = 0;
     RequestHandler m_handler;
+    DWORD m_dispatchTimeoutMs = 5000;
 
     HANDLE m_stopEvent = nullptr;
     std::atomic<bool> m_running{false};
@@ -62,7 +66,7 @@ private:
     std::thread m_singlePipeThread;
 
     std::mutex m_queueMutex;
-    std::deque<PendingRequest*> m_queue;
+    std::deque<std::shared_ptr<PendingRequest>> m_queue;
 };
 
 }  // namespace etab

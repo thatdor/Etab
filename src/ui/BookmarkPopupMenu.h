@@ -42,7 +42,8 @@ public:
                 const RECT* anchorRect,
                 UINT dpi,
                 std::vector<const BookmarkNode*> items,
-                IconCache* iconCache);
+                IconCache* iconCache,
+                bool darkMode = false);
     void Destroy();
 
     HWND Hwnd() const noexcept { return m_hwnd; }
@@ -77,6 +78,7 @@ private:
 
     HWND m_hwnd = nullptr;
     UINT m_dpi = 96;
+    bool m_darkMode = false;
     wil::unique_hfont m_font;
     IconCache* m_iconCache = nullptr;
 
@@ -133,6 +135,7 @@ public:
     bool UpdateDragOver(const std::string& dragNodeId, POINT screenPt);
     bool CommitDragDrop(const std::string& dragNodeId, POINT screenPt);
     void ClearAllDragFeedback();
+    void SetDarkMode(bool dark);
     void HandleDragMove(const std::string& dragNodeId, POINT screenPt);
     void HandleDragDrop(const std::string& dragNodeId, POINT screenPt);
     void RefreshFromModel(const BookmarkModel* model);
@@ -148,6 +151,7 @@ private:
 
     HWND m_ownerHwnd = nullptr;
     UINT m_dpi = 96;
+    bool m_darkMode = false;
     IconCache* m_iconCache = nullptr;
     bool m_closeOnMiddleClick = false;
     BookmarkPopupCallbacks m_callbacks;

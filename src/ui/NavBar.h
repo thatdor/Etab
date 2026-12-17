@@ -24,6 +24,7 @@ struct NavBarCallbacks {
     std::function<void()> onUp;
     std::function<void()> onRefresh;
     std::function<void()> onNewFolder;
+    std::function<void()> onToggleSplitView;
     std::function<void()> onToggleBookmark;
     std::function<void(POINT screenPt)> onOpenMenu;
     std::function<void(std::wstring_view path)> onNavigatePath;
@@ -41,10 +42,12 @@ public:
     bool Create(HWND parentHwnd, UINT dpi, NavBarCallbacks callbacks);
     void SetBounds(int x, int y, int width, int height);
     void SetDpi(UINT dpi);
+    void SetDarkMode(bool dark);
     int PreferredHeight() const noexcept;
 
     void SetPath(std::wstring_view path, std::wstring_view displayTitle = {});
     void SetBookmarked(bool bookmarked);
+    void SetSplitViewActive(bool active);
     void SetNavigationState(bool canBack, bool canForward, bool hasRecent, bool canCreateFolder);
     void FocusAddressBar();
     bool HandleEditKey(const MSG& msg);
@@ -63,9 +66,15 @@ private:
         Up = 3,
         Refresh = 4,
         NewFolder = 5,
-        Star = 6,
-        Menu = 7,
-        Count = 8
+        SplitView = 6,
+        Star = 7,
+        Menu = 8,
+        Count = 9
+    };
+
+    struct BreadcrumbSep {
+        RECT rect{};
+        size_t parentSegmentIndex = 0;
     };
 
     int Scale(int dip) const noexcept;
@@ -76,10 +85,12 @@ private:
     void EnterEditMode();
     void ExitEditMode(bool restoreText);
     void ShowOverflowBreadcrumbsMenu();
+    void ShowSubfoldersMenu(size_t sepIndex);
     bool IsButtonEnabled(ButtonId id) const noexcept;
     void UpdateTooltip(int hoverBtn);
     int HitTestButton(POINT pt) const noexcept;
     int HitTestSegment(POINT pt) const noexcept;
+    int HitTestSeparator(POINT pt) const noexcept;
     void Paint(HDC hdc);
     std::wstring ReadEditText() const;
 
@@ -93,6 +104,7 @@ private:
     HWND m_editHwnd = nullptr;
     HWND m_tooltipHwnd = nullptr;
     UINT m_dpi = 96;
+    bool m_darkMode = false;
     wil::unique_hfont m_font;
     wil::unique_hfont m_iconFont;
     wil::unique_hfont m_smallIconFont;
@@ -103,6 +115,7 @@ private:
     std::wstring m_displayTitle;
     std::wstring m_lastTooltipText;
     bool m_bookmarked = false;
+    bool m_splitViewActive = false;
     bool m_editMode = false;
     bool m_canBack = false;
     bool m_canForward = false;
@@ -113,13 +126,14 @@ private:
     size_t m_firstVisibleSegment = 0;
     bool m_hasOverflowSegments = false;
     RECT m_overflowSegRect{};
-    std::vector<RECT> m_sepRects;
+    std::vector<BreadcrumbSep> m_seps;
 
     std::array<RECT, static_cast<size_t>(ButtonId::Count)> m_buttonRects{};
     int m_dividerX = -1;
     RECT m_addressBoxRect{};
     int m_hoverButton = -1;
     int m_hoverSegment = -1;
+    int m_hoverSep = -1;
     bool m_hoverOverflowSeg = false;
     bool m_trackingMouse = false;
 };

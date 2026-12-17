@@ -35,11 +35,19 @@ std::wstring StripTrailingSlashForTarget(std::wstring_view path) {
 TabSession::TabSession(uint64_t id,
                        PCIDLIST_ABSOLUTE initialPidl,
                        bool showStatusBar,
-                       StateChangedCallback onStateChanged)
+                       StateChangedCallback onStateChanged,
+                       PaneVisibilityConfig paneVis,
+                       IconCache* iconCache,
+                       HWND iconNotifyHwnd,
+                       UINT iconNotifyMsg)
     : m_id(id),
-      m_showStatusBar(showStatusBar),
+      m_iconCache(iconCache),
+      m_iconNotifyHwnd(iconNotifyHwnd),
+      m_iconNotifyMsg(iconNotifyMsg),
+      m_paneVis(paneVis),
       m_lastAccessTick(GetTickCount64()),
       m_onStateChanged(std::move(onStateChanged)) {
+    m_paneVis.statusBar = showStatusBar;
     if (initialPidl) {
         m_currentPidl = ClonePidl(initialPidl);
     } else {
@@ -141,7 +149,7 @@ bool TabSession::EnsureInitialized(HWND parentHwnd, const RECT& bounds) {
         return false;
     }
 
-    // EBO_SHOWFRAMES is required so ExplorerBrowser renders the NavPane and
+    // EBO_SHOWFRAMES is required so ExplorerBrowser renders panes and
     // queries SID_ExplorerPaneVisibility from our site.
     m_browser->SetOptions(EBO_SHOWFRAMES | EBO_NOBORDER);
 
@@ -212,6 +220,32 @@ void TabSession::Destroy() {
     m_containerHwnd = nullptr;
     m_initialized = false;
     m_visible = false;
+}
+
+void TabSession::ApplyPaneVisibility(const PaneVisibilityConfig& vis, HWND parentHwnd, const RECT& bounds) {
+    const bool changed = (m_paneVis.statusBar != vis.statusBar ||
+                          m_paneVis.navPane != vis.navPane ||
+                          m_paneVis.previewPane != vis.previewPane ||
+                          m_paneVis.detailsPane != vis.detailsPane);
+    m_paneVis = vis;
+    if (!changed || !m_initialized) {
+        return;
+    }
+
+    const bool wasVisible = m_visible;
+    if (!wasVisible) {
+        Hibernate();
+        return;
+    }
+
+    const bool hadFocus = IsFileViewFocused();
+    Destroy();
+    if (EnsureInitialized(parentHwnd, bounds)) {
+        SetVisible(true);
+        if (hadFocus) {
+            FocusView();
+        }
+    }
 }
 
 void TabSession::SetBounds(const RECT& bounds) {
@@ -739,8 +773,28 @@ std::vector<std::wstring> TabSession::SelectedItemPaths() const {
     return result;
 }
 
-std::vector<ViewItemEntry> TabSession::EnumerateCurrentViewItems(size_t maxItems) const {
+size_t TabSession::GetCurrentViewItemCount() const {
+    if (!m_browser) {
+        return 0;
+    }
+    wil::com_ptr<IFolderView2> folderView;
+    if (FAILED(m_browser->GetCurrentView(IID_PPV_ARGS(&folderView))) || !folderView) {
+        return 0;
+    }
+    int count = 0;
+    if (FAILED(folderView->ItemCount(SVGIO_ALLVIEW, &count)) || count < 0) {
+        return 0;
+    }
+    return static_cast<size_t>(count);
+}
+
+std::vector<ViewItemEntry> TabSession::EnumerateCurrentViewItems(size_t maxItems,
+                                                                 size_t startIndex,
+                                                                 size_t* outTotalCount) const {
     std::vector<ViewItemEntry> result;
+    if (outTotalCount) {
+        *outTotalCount = 0;
+    }
     if (!m_browser || maxItems == 0) {
         return result;
     }
@@ -756,10 +810,16 @@ std::vector<ViewItemEntry> TabSession::EnumerateCurrentViewItems(size_t maxItems
     if (FAILED(items->GetCount(&count)) || count == 0) {
         return result;
     }
+    if (outTotalCount) {
+        *outTotalCount = static_cast<size_t>(count);
+    }
+    if (startIndex >= count) {
+        return result;
+    }
 
-    const size_t limit = std::min<size_t>(count, maxItems);
-    result.reserve(limit);
-    for (DWORD i = 0; i < static_cast<DWORD>(limit); ++i) {
+    const size_t endIndex = std::min<size_t>(count, startIndex + maxItems);
+    result.reserve(endIndex - startIndex);
+    for (DWORD i = static_cast<DWORD>(startIndex); i < static_cast<DWORD>(endIndex); ++i) {
         wil::com_ptr<IShellItem> item;
         if (FAILED(items->GetItemAt(i, &item)) || !item) {
             continue;
@@ -797,6 +857,61 @@ std::vector<ViewItemEntry> TabSession::EnumerateCurrentViewItems(size_t maxItems
         result.push_back(std::move(entry));
     }
     return result;
+}
+
+UniquePidl TabSession::ResolveFolderPidlByDisplayName(std::wstring_view displayName) const {
+    if (!m_browser || displayName.empty()) {
+        return nullptr;
+    }
+    wil::com_ptr<IFolderView2> folderView;
+    if (FAILED(m_browser->GetCurrentView(IID_PPV_ARGS(&folderView))) || !folderView) {
+        return nullptr;
+    }
+    wil::com_ptr<IShellItemArray> items;
+    if (FAILED(folderView->Items(SVGIO_ALLVIEW, IID_PPV_ARGS(&items))) || !items) {
+        return nullptr;
+    }
+    DWORD count = 0;
+    if (FAILED(items->GetCount(&count)) || count == 0) {
+        return nullptr;
+    }
+
+    const std::wstring target(displayName);
+    for (DWORD i = 0; i < count; ++i) {
+        wil::com_ptr<IShellItem> item;
+        if (FAILED(items->GetItemAt(i, &item)) || !item) {
+            continue;
+        }
+
+        SFGAOF attrs = 0;
+        if (FAILED(item->GetAttributes(SFGAO_FOLDER | SFGAO_STREAM, &attrs))) {
+            continue;
+        }
+        if ((attrs & SFGAO_FOLDER) == 0 || (attrs & SFGAO_STREAM) != 0) {
+            continue;
+        }
+
+        bool matched = false;
+        wil::unique_cotaskmem_string str;
+        if (SUCCEEDED(item->GetDisplayName(SIGDN_NORMALDISPLAY, &str)) && str &&
+            _wcsicmp(str.get(), target.c_str()) == 0) {
+            matched = true;
+        }
+        if (!matched) {
+            str.reset();
+            if (SUCCEEDED(item->GetDisplayName(SIGDN_PARENTRELATIVEPARSING, &str)) && str &&
+                _wcsicmp(str.get(), target.c_str()) == 0) {
+                matched = true;
+            }
+        }
+        if (matched) {
+            PIDLIST_ABSOLUTE rawPidl = nullptr;
+            if (SUCCEEDED(SHGetIDListFromObject(item.get(), &rawPidl)) && rawPidl) {
+                return UniquePidl(rawPidl);
+            }
+        }
+    }
+    return nullptr;
 }
 
 bool TabSession::SelectItemByAbsolutePidl(PCIDLIST_ABSOLUTE absPidl, bool focusView) {
@@ -842,6 +957,14 @@ bool TabSession::IsFileViewFocused() const {
     return true;
 }
 
+HICON TabSession::Icon() const {
+    if (m_iconCache && m_currentPidl) {
+        return m_iconCache->GetIconForPidlOrRequest(
+            m_currentPidl.get(), m_addressPath, m_iconNotifyHwnd, m_iconNotifyMsg);
+    }
+    return m_icon.get();
+}
+
 void TabSession::RefreshMetadataFromPidl(PCIDLIST_ABSOLUTE pidl) {
     if (!pidl) {
         m_title = L"New Tab";
@@ -853,7 +976,12 @@ void TabSession::RefreshMetadataFromPidl(PCIDLIST_ABSOLUTE pidl) {
     auto display = GetDisplayNameFromPidl(pidl, SIGDN_NORMALDISPLAY);
     m_title = display.empty() ? L"Folder" : std::move(display);
     m_addressPath = GetEditablePathFromPidl(pidl);
-    m_icon = GetSmallIconFromPidl(pidl);
+    if (m_iconCache) {
+        m_icon.reset();
+        m_iconCache->GetIconForPidlOrRequest(pidl, m_addressPath, m_iconNotifyHwnd, m_iconNotifyMsg);
+    } else {
+        m_icon = GetSmallIconFromPidl(pidl);
+    }
 }
 
 }  // namespace etab

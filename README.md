@@ -1,37 +1,38 @@
 # Etab
 
-基于 **纯 Win32 C++20 + 微软原生 `IExplorerBrowser`** 构建的轻量级 Windows 10 多标签文件资源管理器。
+基于 **纯 Win32 C++20 + 微软原生 `IExplorerBrowser`** 构建的轻量级 Windows 10/11 多标签文件资源管理器。
 
 ---
 
 ## 核心特性
 
-- **原生 Windows 10 文件视图内核**
+- **原生 Windows 文件视图内核**
   - 直接托管 `CLSID_ExplorerBrowser` / `SHELLDLL_DefView`，保留系统原生左侧导航树、右侧文件列表、缩略图、云盘同步角标、WSL（`\\wsl$`）/MTP/压缩包浏览以及完整右键扩展菜单（如 VS Code `Open with Code`、Git Bash、`Shift + 右键`）。
-  - 通过 `IExplorerPaneVisibility` 裁剪多余原生工具栏与 Ribbon，避免双重菜单栏；关闭标签严格执行 `Unadvise` → `SetSite(nullptr)` → `Destroy()`，无目录句柄残留。
+  - 通过 `IExplorerPaneVisibility` 裁剪多余工具栏与 Ribbon，支持**按需即时切换**左侧导航窗格（`Ctrl+Shift+E`）、预览窗格（`Alt+P`）、详细信息窗格（`Alt+Shift+P`）与底部状态栏；关闭标签严格执行 `Unadvise` → `SetSite(nullptr)` → `Destroy()`，无目录句柄残留。
 - **极低开销与单任务栏图标**
-  - 顶部标签栏、导航栏、嵌套书签栏与右下角快速过滤浮窗均采用纯 Win32 GDI 双缓冲按需重绘，**静止状态 GPU 占用 0%**。
-  - 单进程 + 单顶层 `HWND` + `PerMonitorV2` DPI 自适应，任务栏永远只保留 1 个图标；内置 LRU 后台标签休眠（`max_live_tabs`，可配置）与防抖原子会话持久化（`session.json`）。
-- **Chrome / Clover 体验**
-  - DWM 无边框融合标签栏（30 DIP 紧凑行高）：支持拖拽排序、左键切换、中键关闭、双击空白新建标签、右键菜单（锁定/解锁、复制路径、关闭其他、关闭右侧、重新打开已关闭标签 `Ctrl+Shift+T`）。
-  - 支持直接将标签页拖放到书签栏创建快捷书签。
-- **Explorer 面包屑导航栏**
-  - 原生 `Segoe MDL2 Assets` 图标按钮：后退、前进、**最近访问位置下拉菜单**、上一级、刷新、**新建文件夹**（`Ctrl+Shift+N`，创建后自动进入重命名状态）、收藏星标、设置菜单。
-  - 可点击任意中间层级的面包屑路径跳转；聚焦地址栏（点击或 `Ctrl+L` / `Alt+D`）自动全选并切换为纯文本编辑框，支持环境变量展开及输入 `cmd` / `powershell` 在当前目录直接唤起终端。
+  - 顶部标签栏、导航栏、嵌套书签栏、命令面板与右下角快速过滤浮窗均采用纯 Win32 GDI 双缓冲按需重绘，**静止状态 GPU 占用 0%**。
+  - 单进程 + 单顶层 `HWND` + `PerMonitorV2` DPI 自适应，支持 Windows 11 贴靠布局（Snap Layouts）；内置 LRU 后台标签休眠（`max_live_tabs`，可配置）、`IconCache` LRU 图标缓存与常驻后台防抖原子会话持久化（`session.json`）。
+- **深色模式与中英双语（i18n）**
+  - 内置浅色 / 深色 / 跟随系统（响应 `ImmersiveColorSet`）完整 `ThemePalette` 主题适配。
+  - 支持自动跟随系统 / 简体中文 / English 界面切换。
+- **Chrome / Clover 体验与双栏分屏**
+  - DWM 无边框融合标签栏（30 DIP 紧凑行高）：支持拖拽排序、溢出滚轮滑动与 `v` 标签下拉菜单、完整路径 Tooltip、左键切换、中键关闭、双击空白新建标签、标签复制（`Ctrl+Shift+K`）、自定义别名与标签色条、拖拽分离为独立窗口或合并到其他 Etab 窗口。
+  - **双栏分屏视图（`F3` / `F6`）**：单窗口内左右并排浏览两个独立标签组，支持拖拽分隔条调节比例及点击任意一侧立即激活。
+  - **跨标签与书签文件拖拽**：拖动文件悬停标签页 450ms 自动切换标签，直接松手拖入标签或书签目录执行原生 `IFileOperation` 移动/复制（同卷默认移动、跨卷默认复制，支持 `Ctrl`/`Shift` 修饰）。
+  - **工作区（Workspaces）**：一键保存与切换多组标签页与分屏会话配置（`workspaces.json`）。
+- **Explorer 面包屑导航栏与命令扩展**
+  - 原生 `Segoe MDL2 Assets` 图标按钮：后退、前进、最近访问位置下拉菜单、上一级、刷新、新建文件夹（`Ctrl+Shift+N`）、双栏分屏、收藏星标、设置菜单。
+  - 可点击面包屑路径跳转及 `>` 分隔符同级子目录菜单；编辑框支持原生 `SHAutoComplete` 路径自动补全、环境变量展开，以及输入 `cmd` / `powershell` / `pwsh` / `wt` / `code` / `wsl` / `bash`（含参数与 `config.json` 自定义 `address_aliases`）在当前目录唤起终端或编辑器。
 - **Chrome 式无限嵌套书签栏**
   - 支持多级文件夹嵌套、超出宽度自动折叠到右侧 `»` 溢出菜单、左键当前标签打开、中键后台新建标签打开。
-  - 支持从文件列表拖入文件夹、书签栏横向拖拽排序、弹出菜单内纵向拖拽排序及跨文件夹拖拽移动。
-  - 支持一键导入 **OneCommander** 收藏夹（自动去重）。
-- **右下角“随打即找”即时搜索浮窗**
-  - 在文件视图聚焦时直接打字（支持英文与中文输入法）或按 `Ctrl+F` 唤起右下角轻量过滤面板。
-  - 支持空格分词多条件模糊匹配、**GB2312 汉字拼音首字母匹配**（如输入 `qdt` 匹配 `气动图.png`），并在文件列表中实时同步高亮选中项。
-- **Clover 核心鼠标手感与单实例命令行路由**
-  - 基于线程内 `WH_MOUSE` + UI Automation 的空白区域双击返回上一级（精确区分列表项与空白画布，兼容所有视图模式）。
-  - 支持鼠标侧键（`XBUTTON1` / `XBUTTON2`）后退/前进，以及中键点击文件夹在后台新标签打开。
-  - 单实例命名管道路由：外部传入目录或文件路径时，自动激活主窗口并在新标签页打开目录及定位高亮文件。
-- **可选系统接管（默认关闭）**
-  - 仅操作当前用户 `HKCU\Software\Classes\Folder\shell\open\command` 与 `Drive`，不修改 `HKLM`，可随时在设置中一键无痕还原。
-  - 提供可选内置 `Win+E` 快捷键拦截开关，同时在 [`docs/win_e_hotkey.ahk`](docs/win_e_hotkey.ahk) 提供零钩子 AutoHotkey v2 映射脚本。
+  - 支持从文件列表拖入文件夹创建书签、拖拽文件到书签直接拷贝/移动、书签栏横向拖拽排序、弹出菜单内纵向拖拽排序及跨文件夹拖拽移动。
+- **全局快速跳转 / 命令面板与“随打即找”深层搜索**
+  - **`Ctrl+P` / `Ctrl+Shift+P` 全局命令面板**：极速检索所有打开的标签、书签、最近访问位置与工作区；输入 `>` 切换至命令模式执行各类操作。
+  - **右下角“随打即找”浮窗**：文件视图聚焦直接打字或按 `Ctrl+F` 唤起，支持空格分词、**简繁中文拼音首字母与全拼匹配**、命中字符高亮以及超大目录分批加载。
+  - **Everything / 子目录深层搜索**：按 `Ctrl+Shift+F` 或在搜索框输入 `/`（或 `ev:`）触发，本机运行 Everything 时优先通过 `WM_COPYDATA` IPC 毫秒级检索，未运行时自动回退为可取消的局部递归搜索。
+- **Clover 鼠标手感、单实例路由与系统托盘常驻**
+  - 线程内 `WH_MOUSE` + UI Automation：精确判定空白双击返回上一级、鼠标侧键（`XBUTTON1`/`XBUTTON2`）后退/前进、中键点击文件夹/盘符/本地化目录后台新标签打开。
+  - 支持**关闭窗口最小化到系统托盘**、关闭最后一个标签行为配置（退出 / 打开默认页 / 最小化到托盘）及**开机自动启动（HKCU Run）**；搭配可选 `HKCU` 默认文件夹接管与 `Win+E` 拦截开关实现 0ms 秒开。
 
 ---
 
@@ -40,27 +41,33 @@
 | 快捷键 / 鼠标动作 | 功能 |
 | --- | --- |
 | `Ctrl+T` / 双击标签栏空白处 | 新建标签页 |
+| `Ctrl+Shift+K` | 复制当前标签页 |
 | `Ctrl+W` / `Ctrl+F4` / 中键点击标签 | 关闭当前（或指定）标签页 |
 | `Ctrl+Shift+T` | 恢复最近关闭的标签页 |
 | `Ctrl+Tab` / `Ctrl+Shift+Tab` | 向后 / 向前切换标签页 |
 | `Ctrl+1` ~ `Ctrl+8` / `Ctrl+9` | 切换到第 1~8 个 / 最后一个标签页 |
+| `F3` / `F6` | 开启或关闭双栏分屏视图 / 切换左右活动分屏 |
+| `Ctrl+P` / `Ctrl+Shift+P` | 打开全局快速跳转 / 命令面板 |
 | `Ctrl+L` / `Alt+D` | 聚焦并全选地址栏 |
 | `Alt+←` / `Alt+→` / `Alt+↑` | 后退 / 前进 / 返回上一级 |
+| `Alt+P` / `Alt+Shift+P` / `Ctrl+Shift+E` | 切换预览窗格 / 详细信息窗格 / 左侧导航窗格 |
 | 鼠标侧键 1 / 2 | 后退 / 前进 |
 | 文件区空白处双击 | 返回上一级目录 |
-| 中键点击文件夹 / 书签 | 在后台新建标签页打开 |
+| 中键点击文件夹 / 盘符 / 书签 | 在后台新建标签页打开 |
+| 拖拽文件到标签页或书签 | 悬停 450ms 自动切页 / 直接移动或复制文件 |
 | `F5` / `Ctrl+R` | 刷新当前目录视图 |
 | `Ctrl+Shift+N` | 在当前目录新建文件夹并进入重命名 |
 | `Ctrl+Shift+C` | 复制选中文件/文件夹路径（未选中则复制当前目录路径） |
 | `Ctrl+Shift+B` | 显示 / 隐藏书签栏 |
 | 直接键入字符 / `Ctrl+F` | 唤起右下角随打即找面板（`Enter` 打开、`Ctrl+Enter` 仅定位、`Ctrl+Shift+C` 复制路径、`Esc` 关闭） |
+| `Ctrl+Shift+F` 或搜索框输入 `/` | 切换至 Everything / 当前子树深层搜索 |
 
 ---
 
 ## 下载与便携使用
 
-1. 从 [GitHub Releases](https://github.com/thatdor/Etab/releases) 下载 `Etab-0.1.0-win64.zip` 并解压到任意目录。
-2. 直接运行 `Etab.exe`（配置文件 `config.json`、书签 `bookmarks.json` 与会话 `session.json` 会自动保存在可执行文件同级目录，纯便携模式）。
+1. 从 [GitHub Releases](https://github.com/thatdor/Etab/releases) 下载发行压缩包并解压到任意目录。
+2. 直接运行 `Etab.exe`（配置文件 `config.json`、书签 `bookmarks.json`、工作区 `workspaces.json` 与会话 `session.json` 会自动保存在可执行文件同级目录，纯便携模式）。
 
 ### 运行环境要求
 - Windows 10 1903 及以上（x64）
@@ -99,6 +106,7 @@ Etab.exe --new-instance           强制启动独立新窗口实例
 .\build\release\etab_m2_test.exe
 .\build\release\etab_m3_test.exe
 .\build\release\etab_m4_test.exe
+.\build\release\etab_m5_test.exe
 ```
 
 ---
@@ -107,13 +115,15 @@ Etab.exe --new-instance           强制启动独立新窗口实例
 
 | 路径 | 说明 |
 | --- | --- |
-| `src/app/` | 程序入口、单实例与命令行解析、配置/会话/书签持久化 |
-| `src/shell/` | `TabSession`、`IExplorerBrowser` 宿主站点、PIDL 工具与异步图标缓存 |
-| `src/ui/` | 主窗口（DWM/DPI）、标签栏、面包屑导航栏、嵌套书签栏、随打即找浮窗、设置页 |
+| `src/app/` | 程序入口、单实例与命令行解析、i18n、配置/会话/工作区/书签持久化 |
+| `src/shell/` | `TabSession`、`IExplorerBrowser` 宿主站点、`FileOps`、PIDL 工具与 LRU 异步图标缓存 |
+| `src/search/` | 简繁全拼/首字母模糊匹配引擎（`PinyinIndex`）与 Everything IPC / 递归搜索 |
+| `src/ui/` | 主窗口（DWM/DPI/双栏/Snap）、主题调色板、标签栏、面包屑导航栏、嵌套书签栏、随打即找浮窗、全局命令面板、设置页 |
 | `src/input/` | 快捷键路由仲裁与线程级空白双击/侧键鼠标钩子 |
 | `src/ipc/` | Named Pipe 单实例与外部定位指令服务 |
-| `src/integration/` | 可选 `HKCU` 默认文件夹接管与 `Win+E` 钩子封装 |
+| `src/integration/` | 可选 `HKCU` 默认文件夹接管、开机自启、`Win+E` 钩子与系统托盘管理 |
 | `plugins/ListaryPlugin/` | 面向 Listary v6 的 C# 插件桥接源码（`Listary.FileAppPlugin`） |
 | `resources/` | 应用图标（`etab.ico`）、Win32 资源脚本与 `PerMonitorV2` 清单 |
-| `tests/` | M1–M4 自动化冒烟、IPC、UI 与 50 标签压测套件 |
+| `tests/` | M1–M5 自动化冒烟、IPC、UI、新特性与 50 标签压测套件 |
 | `docs/` | 辅助脚本（如 `win_e_hotkey.ahk`） |
+| `.github/workflows/` | GitHub Actions 自动构建与测试 CI 配置 |

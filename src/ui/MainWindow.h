@@ -5,6 +5,7 @@
 #include "app/SessionStore.h"
 #include "input/AcceleratorRouter.h"
 #include "input/MouseHookManager.h"
+#include "integration/TrayIconManager.h"
 #include "integration/WinEHook.h"
 #include "ipc/IpcServer.h"
 #include "shell/IconCache.h"
@@ -12,6 +13,7 @@
 #include "shell/TabSession.h"
 #include "ui/BookmarkBar.h"
 #include "ui/BookmarkPopupMenu.h"
+#include "ui/CommandPaletteOverlay.h"
 #include "ui/NavBar.h"
 #include "ui/QuickSearchOverlay.h"
 #include "ui/TabStrip.h"
@@ -19,6 +21,7 @@
 #include <windows.h>
 #include <wil/resource.h>
 
+#include <condition_variable>
 #include <cstdint>
 #include <deque>
 #include <filesystem>
@@ -52,28 +55,56 @@ public:
 
     bool ReorderTab(size_t fromIndex, size_t toIndex);
     bool TogglePinTab(size_t index);
+    bool DuplicateTab(size_t index);
+    bool RenameTabAlias(size_t index);
+    bool SetTabAlias(size_t index, std::wstring alias);
+    bool SetTabColor(size_t index, std::optional<COLORREF> color);
     void CloseOtherTabs(size_t keepIndex);
     void CloseTabsToRight(size_t index);
     bool CopyTabPath(size_t index) const;
     bool CopySelectedPathsOrCurrentFolder() const;
 
+    // Dual-pane split view
+    void ToggleSplitView();
+    bool IsSplitView() const noexcept { return m_splitView; }
+    int ActivePaneIndex() const noexcept { return m_activePane; }
+    void SetActivePane(int paneIndex);
+    size_t PaneTabCount(int paneIndex) const noexcept;
+    TabSession* PaneActiveTab(int paneIndex) const noexcept;
+
+    // Pane visibility toggles
     void ToggleBookmarkBar();
+    void ToggleStatusBar();
+    void ToggleNavPane();
+    void TogglePreviewPane();
+    void ToggleDetailsPane();
     void ToggleCurrentFolderBookmark();
     bool CreateNewFolderInActiveTab(std::wstring* outCreatedPath = nullptr);
 
+    // Workspaces
+    bool SaveCurrentAsWorkspace(const std::wstring& name);
+    bool SwitchToWorkspace(const std::wstring& name);
+    bool DeleteWorkspace(const std::wstring& name);
+    const std::vector<WorkspaceProfile>& Workspaces() const noexcept { return m_workspaces; }
+
+    // Session & bookmarks
     bool RestoreSession();
     void SaveSessionNow();
     bool SaveBookmarksNow();
+    void ApplyThemeFromConfig();
 
-    size_t TabCount() const noexcept { return m_tabs.size(); }
-    std::optional<size_t> ActiveTabIndex() const noexcept { return m_activeIndex; }
+    size_t TabCount() const noexcept { return ActivePane().tabs.size(); }
+    std::optional<size_t> ActiveTabIndex() const noexcept { return ActivePane().activeIndex; }
     std::optional<size_t> FindTabIndexById(uint64_t tabId) const noexcept;
     TabSession* ActiveTab() const noexcept;
     TabSession* TabAt(size_t index) const noexcept;
     void BringToForeground();
+    void RestoreFromTray();
 
     std::wstring ProcessPipeName() const { return m_ipcServer.ProcessPipeName(); }
 
+    const AppConfig& Config() const noexcept { return m_config; }
+    AppConfig& MutableConfig() noexcept { return m_config; }
     BookmarkModel& Bookmarks() noexcept { return m_bookmarks; }
     BookmarkMenuController& BookmarkMenu() noexcept { return m_bookmarkMenu; }
     IconCache& Icons() noexcept { return m_iconCache; }
@@ -83,7 +114,9 @@ public:
     const BookmarkBar& GetBookmarkBar() const noexcept { return m_bookmarkBar; }
     BookmarkBar& MutableBookmarkBar() noexcept { return m_bookmarkBar; }
     QuickSearchOverlay& MutableQuickSearch() noexcept { return m_quickSearch; }
+    CommandPaletteOverlay& MutableCommandPalette() noexcept { return m_commandPalette; }
     bool OpenQuickSearch(std::wstring initialQuery = {}, bool closeOnEmptyBackspace = false);
+    bool OpenCommandPalette(bool commandMode);
 
     HWND Hwnd() const noexcept { return m_hwnd; }
 
@@ -92,21 +125,28 @@ public:
     HWND GetAddressEditHwnd() const override { return m_navBar.AddressEditHwnd(); }
     HWND GetQuickSearchHwnd() const override { return m_quickSearch.Hwnd(); }
     HWND GetQuickSearchEditHwnd() const override { return m_quickSearch.EditHwnd(); }
+    HWND GetCommandPaletteHwnd() const override { return m_commandPalette.Hwnd(); }
+    HWND GetCommandPaletteEditHwnd() const override { return m_commandPalette.EditHwnd(); }
     bool HandleAddressEditKey(const MSG& msg) override;
     bool HandleQuickSearchKey(const MSG& msg) override;
+    bool HandleCommandPaletteKey(const MSG& msg) override;
     bool HandleAppShortcut(const MSG& msg) override;
     bool TryBeginQuickSearchFromKey(MSG& msg) override;
     bool TranslateActiveViewAccelerator(MSG& msg) override;
 
     // IMouseHookHost
     HWND GetActiveViewContainerHwnd() const override;
+    bool IsAnyViewContainerHwnd(HWND hwnd) const override;
     std::wstring GetActiveFolderFileSystemPath() const override;
     BookmarkMenuController* GetBookmarkMenuController() override { return &m_bookmarkMenu; }
     bool IsBlankDoubleClickGoUpEnabled() const override { return m_config.double_click_blank_go_up; }
+    void OnMouseDownInWindow(HWND hwnd) override;
     void RequestGoUpFromHook() override;
     void RequestGoBackFromHook() override;
     void RequestGoForwardFromHook() override;
     void RequestOpenBackgroundFolderFromHook(const std::wstring& path) override;
+    void RequestOpenBackgroundItemFromHook(const std::wstring& itemName,
+                                           const std::wstring& fallbackPath) override;
 
     static constexpr UINT WM_APP_GO_UP = WM_APP + 10;
     static constexpr UINT WM_APP_OPEN_BG_FOLDER = WM_APP + 11;
@@ -114,31 +154,74 @@ public:
     static constexpr UINT WM_APP_WIN_E = WM_APP + 13;
     static constexpr UINT WM_APP_GO_BACK = WM_APP + 14;
     static constexpr UINT WM_APP_GO_FORWARD = WM_APP + 15;
+    static constexpr UINT WM_APP_TRAY_ICON = WM_APP + 16;
+    static constexpr UINT WM_APP_TAB_ICON_READY = WM_APP + 17;
+    static constexpr UINT WM_APP_QS_CHUNK = WM_APP + 18;
+    static constexpr UINT WM_APP_OPEN_BG_ITEM = WM_APP + 19;
 
 private:
+    struct PaneState {
+        std::vector<std::unique_ptr<TabSession>> tabs;
+        std::optional<size_t> activeIndex;
+    };
+
     struct RecentLocation {
         std::wstring title;
         std::wstring path;
     };
 
+    struct BgItemRequest {
+        std::wstring itemName;
+        std::wstring fallbackPath;
+    };
+
+    struct QuickSearchSnapshotCache {
+        std::wstring folderKey;
+        FILETIME dirMtime{};
+        size_t itemCount = 0;
+        std::vector<ViewItemEntry> items;
+    };
+
+    PaneState& ActivePane() noexcept { return m_panes[m_splitView ? m_activePane : 0]; }
+    const PaneState& ActivePane() const noexcept { return m_panes[m_splitView ? m_activePane : 0]; }
+
+    int Scale(int dip) const noexcept;
+    PaneVisibilityConfig CurrentPaneVisibility() const noexcept;
+    void ApplyPaneVisibilityToAllTabs();
+    void UpdateTrayPresence();
+
     std::string HandleIpcJson(const std::string& requestJson);
     void ShowSettingsMenu(POINT screenPt);
     void ShowRecentLocationsMenu(POINT screenPt);
+    void ShowTabListMenu(POINT screenPt);
     void RecordRecentLocation(const std::wstring& title, const std::wstring& path);
     void OpenSettingsPage();
     void ImportOneCommanderBookmarks();
+    void LaunchTerminalInFolder(const std::wstring& cwd, const std::wstring& tool = L"cmd");
+
+    void EnsureSessionWorkerStarted();
+    void StopSessionWorker();
     void SaveSessionAsync();
-    void JoinSessionSaveThread();
+    size_t InsertTabInPane(int paneIndex, PCIDLIST_ABSOLUTE pidl, bool pinned);
     size_t InsertTab(PCIDLIST_ABSOLUTE pidl, bool pinned);
+    bool SwitchToTabInPane(int paneIndex, size_t index, bool focusView);
+    void ApplySessionState(const SessionState& state, bool applyWindowPlacement);
+
     void LayoutChildren();
+    RECT ComputeViewAreaBounds() const;
+    RECT ComputePaneViewBounds(int paneIndex) const;
     RECT ComputeViewBounds() const;
     RECT ComputeViewBoundsScreen() const;
+    void PaintMainWindow(HDC hdc);
     void SyncUiWithActiveTab();
     void RefreshTabStrip();
     void OnTabStateChanged(uint64_t tabId);
     void ShowTabContextMenu(size_t index, POINT screenPt);
     void EnforceMaxLiveTabs();
     bool TryHandleAddressCommand(std::wstring_view input);
+    bool HandleTabTearOffOrMerge(size_t tabIndex, POINT screenPt);
+    void ProcessQuickSearchChunk();
+    void InvalidateQuickSearchCache();
 
     void ScheduleSessionSave();
     SessionState BuildSessionState() const;
@@ -154,34 +237,62 @@ private:
     std::filesystem::path m_configPath;
     std::filesystem::path m_sessionPath;
     std::filesystem::path m_bookmarksPath;
+    std::filesystem::path m_workspacesPath;
 
     HWND m_hwnd = nullptr;
     UINT m_dpi = 96;
+    bool m_darkMode = false;
+    bool m_forceQuit = false;
     wil::unique_hicon m_appIconBig;
     wil::unique_hicon m_appIconSmall;
+    wil::unique_hfont m_paneHeaderFont;
 
     IconCache m_iconCache;
     BookmarkModel m_bookmarks;
     BookmarkMenuController m_bookmarkMenu;
     MouseHookManager m_mouseHook;
     WinEHook m_winEHook;
+    TrayIconManager m_trayIcon;
     IpcServer m_ipcServer;
 
     TabStrip m_tabStrip;
     NavBar m_navBar;
     BookmarkBar m_bookmarkBar;
     QuickSearchOverlay m_quickSearch;
+    CommandPaletteOverlay m_commandPalette;
     std::wstring m_quickSearchFolderKey;
+    QuickSearchSnapshotCache m_qsCache;
+    size_t m_qsChunkNextIndex = 0;
+    size_t m_qsChunkTotalCount = 0;
+    uint64_t m_qsChunkTabId = 0;
+    std::wstring m_qsChunkFolderKey;
 
-    std::vector<std::unique_ptr<TabSession>> m_tabs;
-    std::optional<size_t> m_activeIndex;
+    PaneState m_panes[2];
+    bool m_splitView = false;
+    double m_splitRatio = 0.5;
+    int m_activePane = 0;
+    RECT m_paneHeaderRect[2]{};
+    RECT m_paneCloseRightRect{};
+    RECT m_splitterRect{};
+    bool m_draggingSplitter = false;
+    bool m_hoverSplitter = false;
+    bool m_trackingMouse = false;
+    bool m_trackingNcMouse = false;
+
+    std::vector<WorkspaceProfile> m_workspaces;
     std::deque<UniquePidl> m_closedTabs;
     std::deque<RecentLocation> m_recentLocations;
     std::deque<std::wstring> m_pendingBgFolders;
+    std::deque<BgItemRequest> m_pendingBgItems;
     uint64_t m_nextTabId = 1;
     bool m_sessionDirty = false;
-    std::mutex m_sessionSaveMutex;
-    std::thread m_sessionSaveThread;
+
+    std::thread m_sessionWorker;
+    std::mutex m_sessionMutex;
+    std::condition_variable m_sessionCv;
+    std::optional<SessionState> m_pendingSessionSave;
+    bool m_sessionWorkerStop = false;
+    bool m_sessionSaveInProgress = false;
 };
 
 }  // namespace etab

@@ -1,5 +1,8 @@
 #include "ui/InputDialog.h"
 
+#include "app/I18n.h"
+#include "ui/Theme.h"
+
 #include <wil/resource.h>
 
 #include <algorithm>
@@ -167,6 +170,7 @@ bool RunDialog(HWND owner, std::wstring_view caption, DialogState& st) {
     if (!dlg) {
         return false;
     }
+    ApplyWindowDarkMode(dlg, IsSystemDarkMode());
 
     const int pad = ScaleDip(14, st.dpi);
     const int ctrlW = clientW - pad * 2;
@@ -239,7 +243,7 @@ bool RunDialog(HWND owner, std::wstring_view caption, DialogState& st) {
     const int btnGap = ScaleDip(8, st.dpi);
     makeChild(
         L"BUTTON",
-        L"确定",
+        Tr(L"确定", L"OK"),
         WS_TABSTOP | BS_DEFPUSHBUTTON,
         0,
         clientW - pad - btnW * 2 - btnGap,
@@ -249,7 +253,7 @@ bool RunDialog(HWND owner, std::wstring_view caption, DialogState& st) {
         kIdOk);
     makeChild(
         L"BUTTON",
-        L"取消",
+        Tr(L"取消", L"Cancel"),
         WS_TABSTOP | BS_PUSHBUTTON,
         0,
         clientW - pad - btnW,

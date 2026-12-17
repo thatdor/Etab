@@ -1,14 +1,11 @@
 #include "ipc/IpcServer.h"
 
-#include <wil/resource.h>
-
 #include <algorithm>
 
 namespace etab {
 namespace {
 
 constexpr DWORD kMaxRequestBytes = 64 * 1024;
-constexpr DWORD kUiDispatchTimeoutMs = 5000;
 
 }  // namespace
 
@@ -33,7 +30,8 @@ std::wstring IpcServer::ProcessPipeName() const {
 bool IpcServer::Start(HWND dispatchHwnd,
                       UINT dispatchMsg,
                       bool enableSingleInstancePipe,
-                      RequestHandler handler) {
+                      RequestHandler handler,
+                      DWORD dispatchTimeoutMs) {
     Stop();
 
     if (!dispatchHwnd || !IsWindow(dispatchHwnd) || !handler) {
@@ -48,6 +46,7 @@ bool IpcServer::Start(HWND dispatchHwnd,
     m_dispatchHwnd = dispatchHwnd;
     m_dispatchMsg = dispatchMsg;
     m_handler = std::move(handler);
+    m_dispatchTimeoutMs = std::max<DWORD>(50, dispatchTimeoutMs);
     m_running.store(true, std::memory_order_release);
 
     const std::wstring pidPipe = BuildProcessPipeName(GetCurrentProcessId());
@@ -70,12 +69,12 @@ void IpcServer::Stop() {
     {
         std::lock_guard<std::mutex> lock(m_queueMutex);
         while (!m_queue.empty()) {
-            PendingRequest* req = m_queue.front();
+            auto req = std::move(m_queue.front());
             m_queue.pop_front();
             if (req) {
                 req->responseJson = R"({"ok":false,"error":"shutting_down"})";
-                if (req->doneEvent) {
-                    SetEvent(req->doneEvent);
+                if (req->doneEvent.is_valid()) {
+                    req->doneEvent.SetEvent();
                 }
             }
         }
@@ -99,13 +98,13 @@ void IpcServer::Stop() {
 
 void IpcServer::ProcessPendingRequests() {
     for (;;) {
-        PendingRequest* req = nullptr;
+        std::shared_ptr<PendingRequest> req;
         {
             std::lock_guard<std::mutex> lock(m_queueMutex);
             if (m_queue.empty()) {
                 break;
             }
-            req = m_queue.front();
+            req = std::move(m_queue.front());
             m_queue.pop_front();
         }
 
@@ -121,8 +120,8 @@ void IpcServer::ProcessPendingRequests() {
         } else {
             req->responseJson = R"({"ok":false,"error":"unavailable"})";
         }
-        if (req->doneEvent) {
-            SetEvent(req->doneEvent);
+        if (req->doneEvent.is_valid()) {
+            req->doneEvent.SetEvent();
         }
     }
 }
@@ -132,40 +131,37 @@ std::string IpcServer::DispatchToUiThread(const std::string& requestJson) {
         return R"({"ok":false,"error":"window_unavailable"})";
     }
 
-    wil::unique_event doneEvent;
-    doneEvent.create(wil::EventOptions::ManualReset);
-
-    PendingRequest req;
-    req.requestJson = requestJson;
-    req.doneEvent = doneEvent.get();
+    auto req = std::make_shared<PendingRequest>();
+    req->requestJson = requestJson;
+    req->doneEvent.create(wil::EventOptions::ManualReset);
 
     {
         std::lock_guard<std::mutex> lock(m_queueMutex);
         if (!m_running.load(std::memory_order_acquire)) {
             return R"({"ok":false,"error":"shutting_down"})";
         }
-        m_queue.push_back(&req);
+        m_queue.push_back(req);
     }
 
     if (!PostMessageW(m_dispatchHwnd, m_dispatchMsg, 0, 0)) {
         std::lock_guard<std::mutex> lock(m_queueMutex);
-        auto it = std::find(m_queue.begin(), m_queue.end(), &req);
+        auto it = std::find(m_queue.begin(), m_queue.end(), req);
         if (it != m_queue.end()) {
             m_queue.erase(it);
         }
         return R"({"ok":false,"error":"post_failed"})";
     }
 
-    HANDLE handles[2] = {doneEvent.get(), m_stopEvent};
-    const DWORD waitRes = WaitForMultipleObjects(2, handles, FALSE, kUiDispatchTimeoutMs);
+    HANDLE handles[2] = {req->doneEvent.get(), m_stopEvent};
+    const DWORD waitRes = WaitForMultipleObjects(2, handles, FALSE, m_dispatchTimeoutMs);
     if (waitRes == WAIT_OBJECT_0) {
-        return req.responseJson;
+        return req->responseJson;
     }
 
-    // Remove if still queued before stack req goes out of scope.
+    // Even if UI thread already popped `req`, shared_ptr keeps it alive safely until handler finishes.
     {
         std::lock_guard<std::mutex> lock(m_queueMutex);
-        auto it = std::find(m_queue.begin(), m_queue.end(), &req);
+        auto it = std::find(m_queue.begin(), m_queue.end(), req);
         if (it != m_queue.end()) {
             m_queue.erase(it);
         }

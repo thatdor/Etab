@@ -1,10 +1,15 @@
 #include "ui/NavBar.h"
 
+#include "app/I18n.h"
+#include "ui/Theme.h"
+
 #include <commctrl.h>
+#include <shlwapi.h>
 #include <windowsx.h>
 
 #include <algorithm>
 #include <array>
+#include <filesystem>
 
 namespace etab {
 namespace {
@@ -22,6 +27,16 @@ constexpr wchar_t kGlyphNewFolder[] = L"\uE8F4";
 constexpr wchar_t kGlyphStarOutline[] = L"\uE734";
 constexpr wchar_t kGlyphStarSolid[] = L"\uE735";
 constexpr wchar_t kGlyphMore[] = L"\uE712";
+
+std::wstring EscapeAmpersands(const std::wstring& s) {
+    std::wstring out;
+    out.reserve(s.size() + 4);
+    for (wchar_t ch : s) {
+        if (ch == L'&') out.push_back(L'&');
+        out.push_back(ch);
+    }
+    return out;
+}
 
 }  // namespace
 
@@ -122,7 +137,7 @@ LRESULT CALLBACK NavBar::EditSubclassProc(
 bool NavBar::Create(HWND parentHwnd, UINT dpi, NavBarCallbacks callbacks) {
     m_dpi = dpi ? dpi : 96;
     m_callbacks = std::move(callbacks);
-    m_editBrush.reset(CreateSolidBrush(RGB(255, 255, 255)));
+    m_editBrush.reset(CreateSolidBrush(GetThemePalette(m_darkMode).addrEditBg));
 
     const HINSTANCE hInst = GetModuleHandleW(nullptr);
     EnsureClassRegistered(hInst);
@@ -162,6 +177,7 @@ bool NavBar::Create(HWND parentHwnd, UINT dpi, NavBarCallbacks callbacks) {
     }
 
     SetWindowSubclass(m_editHwnd, &NavBar::EditSubclassProc, kEditSubclassId, reinterpret_cast<DWORD_PTR>(this));
+    SHAutoComplete(m_editHwnd, SHACF_FILESYS_DIRS | SHACF_AUTOSUGGEST_FORCE_ON);
 
     m_tooltipHwnd = CreateWindowExW(
         WS_EX_TOPMOST,
@@ -239,6 +255,19 @@ void NavBar::SetDpi(UINT dpi) {
     }
 }
 
+void NavBar::SetDarkMode(bool dark) {
+    if (m_darkMode != dark) {
+        m_darkMode = dark;
+        m_editBrush.reset(CreateSolidBrush(GetThemePalette(m_darkMode).addrEditBg));
+        if (m_editHwnd && IsWindow(m_editHwnd)) {
+            InvalidateRect(m_editHwnd, nullptr, TRUE);
+        }
+        if (m_hwnd && IsWindow(m_hwnd)) {
+            InvalidateRect(m_hwnd, nullptr, FALSE);
+        }
+    }
+}
+
 void NavBar::LayoutControls() {
     if (!m_hwnd) {
         return;
@@ -277,17 +306,23 @@ void NavBar::LayoutControls() {
     m_buttonRects[static_cast<size_t>(ButtonId::NewFolder)] = RECT{curX, btnTop, curX + btnSize, btnTop + btnSize};
     curX += btnSize + Scale(6);
 
-    const int menuBtnSize = Scale(26);
-    const int menuGap = Scale(4);
+    const int rightBtnSize = Scale(26);
+    const int rightGap = Scale(3);
     m_buttonRects[static_cast<size_t>(ButtonId::Menu)] = RECT{
-        std::max<int>(curX, clientW - padX - menuBtnSize),
+        std::max<int>(curX, clientW - padX - rightBtnSize),
         btnTop,
         clientW - padX,
         btnTop + btnSize};
 
+    m_buttonRects[static_cast<size_t>(ButtonId::SplitView)] = RECT{
+        std::max<int>(curX, static_cast<int>(m_buttonRects[static_cast<size_t>(ButtonId::Menu)].left) - rightGap - rightBtnSize),
+        btnTop,
+        std::max<int>(curX, static_cast<int>(m_buttonRects[static_cast<size_t>(ButtonId::Menu)].left) - rightGap),
+        btnTop + btnSize};
+
     const int boxRight = std::max<int>(
         curX + Scale(48),
-        static_cast<int>(m_buttonRects[static_cast<size_t>(ButtonId::Menu)].left) - menuGap);
+        static_cast<int>(m_buttonRects[static_cast<size_t>(ButtonId::SplitView)].left) - Scale(4));
     m_addressBoxRect = RECT{curX, btnTop, boxRight, btnTop + btnSize};
 
     const int starSize = Scale(24);
@@ -326,7 +361,6 @@ void NavBar::RebuildBreadcrumbs() {
         return;
     }
 
-    // Virtual shell namespace (e.g. ::{20D04FE0-...})
     if (m_currentPath.rfind(L"::", 0) == 0 || m_currentPath.rfind(L"shell:", 0) == 0) {
         const std::wstring label = m_displayTitle.empty() ? m_currentPath : m_displayTitle;
         m_segments.push_back({label, m_currentPath, {}});
@@ -339,7 +373,6 @@ void NavBar::RebuildBreadcrumbs() {
         path.pop_back();
     }
 
-    // Drive root path: e.g. C:\ or D:\mycode\Etab
     if (path.size() >= 2 && path[1] == L':') {
         std::wstring root = path.substr(0, 2) + L"\\";
         m_segments.push_back({root, root, {}});
@@ -363,7 +396,6 @@ void NavBar::RebuildBreadcrumbs() {
         return;
     }
 
-    // UNC / WSL path: \\server\share\dir1\dir2
     if (path.size() > 2 && path[0] == L'\\' && path[1] == L'\\') {
         size_t s1 = path.find(L'\\', 2);
         if (s1 != std::wstring::npos) {
@@ -397,7 +429,7 @@ void NavBar::RebuildBreadcrumbs() {
 }
 
 void NavBar::LayoutBreadcrumbs() {
-    m_sepRects.clear();
+    m_seps.clear();
     m_firstVisibleSegment = 0;
     m_hasOverflowSegments = false;
     m_overflowSegRect = {};
@@ -419,7 +451,7 @@ void NavBar::LayoutBreadcrumbs() {
     const int top = m_addressBoxRect.top + Scale(2);
     const int bottom = m_addressBoxRect.bottom - Scale(2);
     const int segPadX = Scale(6);
-    const int sepW = Scale(12);
+    const int sepW = Scale(14);
     const int overflowW = Scale(20);
 
     HDC hdc = GetDC(m_hwnd);
@@ -446,7 +478,6 @@ void NavBar::LayoutBreadcrumbs() {
         ReleaseDC(m_hwnd, hdc);
     }
 
-    // Fit rightmost segments first if path exceeds address bar width.
     int totalW = 0;
     size_t firstVis = m_segments.size();
     for (size_t i = m_segments.size(); i-- > 0;) {
@@ -466,7 +497,7 @@ void NavBar::LayoutBreadcrumbs() {
     if (m_hasOverflowSegments) {
         m_overflowSegRect = RECT{curX, top, curX + overflowW, bottom};
         curX += overflowW;
-        m_sepRects.push_back(RECT{curX, top, curX + sepW, bottom});
+        m_seps.push_back(BreadcrumbSep{RECT{curX, top, curX + sepW, bottom}, firstVis - 1});
         curX += sepW;
     }
 
@@ -474,8 +505,9 @@ void NavBar::LayoutBreadcrumbs() {
         const int w = std::min<int>(widths[i], std::max<int>(Scale(24), rightEdge - curX));
         m_segments[i].rect = RECT{curX, top, curX + w, bottom};
         curX += w;
-        if (i + 1 < m_segments.size() && curX + sepW < rightEdge) {
-            m_sepRects.push_back(RECT{curX, top, curX + sepW, bottom});
+        if (curX + sepW < rightEdge &&
+            (i + 1 < m_segments.size() || !m_segments[i].targetPath.empty())) {
+            m_seps.push_back(BreadcrumbSep{RECT{curX, top, curX + sepW, bottom}, i});
             curX += sepW;
         }
     }
@@ -501,6 +533,15 @@ void NavBar::SetBookmarked(bool bookmarked) {
         m_bookmarked = bookmarked;
         if (m_hwnd && IsWindow(m_hwnd)) {
             InvalidateRect(m_hwnd, &m_buttonRects[static_cast<size_t>(ButtonId::Star)], FALSE);
+        }
+    }
+}
+
+void NavBar::SetSplitViewActive(bool active) {
+    if (m_splitViewActive != active) {
+        m_splitViewActive = active;
+        if (m_hwnd && IsWindow(m_hwnd)) {
+            InvalidateRect(m_hwnd, &m_buttonRects[static_cast<size_t>(ButtonId::SplitView)], FALSE);
         }
     }
 }
@@ -544,28 +585,31 @@ void NavBar::UpdateTooltip(int hoverBtn) {
     if (hoverBtn >= 0 && hoverBtn < static_cast<int>(ButtonId::Count)) {
         switch (static_cast<ButtonId>(hoverBtn)) {
         case ButtonId::Back:
-            tip = L"后退 (Alt+左箭头)";
+            tip = Tr(L"后退 (Alt+左箭头)", L"Back (Alt+Left)");
             break;
         case ButtonId::Forward:
-            tip = L"前进 (Alt+右箭头)";
+            tip = Tr(L"前进 (Alt+右箭头)", L"Forward (Alt+Right)");
             break;
         case ButtonId::Recent:
-            tip = L"最近访问的位置";
+            tip = Tr(L"最近访问的位置", L"Recent Locations");
             break;
         case ButtonId::Up:
-            tip = L"向上 (Alt+上箭头)";
+            tip = Tr(L"向上 (Alt+上箭头)", L"Up (Alt+Up)");
             break;
         case ButtonId::Refresh:
-            tip = L"刷新 (F5)";
+            tip = Tr(L"刷新 (F5)", L"Refresh (F5)");
             break;
         case ButtonId::NewFolder:
-            tip = L"新建文件夹 (Ctrl+Shift+N)";
+            tip = Tr(L"新建文件夹 (Ctrl+Shift+N)", L"New Folder (Ctrl+Shift+N)");
+            break;
+        case ButtonId::SplitView:
+            tip = Tr(L"双栏分屏视图 (F3)", L"Toggle Split View (F3)");
             break;
         case ButtonId::Star:
-            tip = L"收藏当前文件夹";
+            tip = Tr(L"收藏当前文件夹", L"Bookmark This Folder");
             break;
         case ButtonId::Menu:
-            tip = L"菜单与设置";
+            tip = Tr(L"菜单与设置", L"Menu & Settings");
             break;
         default:
             break;
@@ -628,7 +672,7 @@ void NavBar::ShowOverflowBreadcrumbsMenu() {
         return;
     }
     for (size_t i = 0; i < m_firstVisibleSegment; ++i) {
-        AppendMenuW(menu, MF_STRING, static_cast<UINT_PTR>(i + 1), m_segments[i].label.c_str());
+        AppendMenuW(menu, MF_STRING, static_cast<UINT_PTR>(i + 1), EscapeAmpersands(m_segments[i].label).c_str());
     }
     POINT pt{m_overflowSegRect.left, m_overflowSegRect.bottom + 2};
     ClientToScreen(m_hwnd, &pt);
@@ -647,6 +691,87 @@ void NavBar::ShowOverflowBreadcrumbsMenu() {
         if (!target.empty() && m_callbacks.onNavigatePath) {
             m_callbacks.onNavigatePath(target);
         }
+    }
+}
+
+void NavBar::ShowSubfoldersMenu(size_t sepIndex) {
+    if (sepIndex >= m_seps.size()) {
+        return;
+    }
+    const size_t segIdx = m_seps[sepIndex].parentSegmentIndex;
+    if (segIdx >= m_segments.size()) {
+        return;
+    }
+    const std::wstring& parentPath = m_segments[segIdx].targetPath;
+    if (parentPath.empty()) {
+        return;
+    }
+
+    struct Entry {
+        std::wstring label;
+        std::wstring path;
+    };
+    std::vector<Entry> entries;
+
+    if (parentPath.rfind(L"::", 0) == 0 || parentPath.rfind(L"shell:", 0) == 0) {
+        wchar_t drives[512]{};
+        const DWORD len = GetLogicalDriveStringsW(static_cast<DWORD>(std::size(drives)) - 1, drives);
+        for (const wchar_t* p = drives; len > 0 && *p != L'\0'; p += wcslen(p) + 1) {
+            entries.push_back({p, p});
+        }
+    } else {
+        std::error_code ec;
+        for (const auto& it : std::filesystem::directory_iterator(
+                 parentPath, std::filesystem::directory_options::skip_permission_denied, ec)) {
+            if (entries.size() >= 120) {
+                break;
+            }
+            std::error_code isDirEc;
+            if (!it.is_directory(isDirEc)) {
+                continue;
+            }
+            const std::wstring name = it.path().filename().wstring();
+            if (name.empty()) continue;
+            entries.push_back({name, it.path().wstring()});
+        }
+    }
+
+    if (entries.empty()) {
+        return;
+    }
+
+    std::sort(entries.begin(), entries.end(), [](const Entry& a, const Entry& b) {
+        return _wcsicmp(a.label.c_str(), b.label.c_str()) < 0;
+    });
+
+    const std::wstring nextPath = (segIdx + 1 < m_segments.size()) ? m_segments[segIdx + 1].targetPath : L"";
+
+    HMENU menu = CreatePopupMenu();
+    if (!menu) {
+        return;
+    }
+    for (size_t i = 0; i < entries.size(); ++i) {
+        UINT flags = MF_STRING;
+        if (!nextPath.empty() && _wcsicmp(entries[i].path.c_str(), nextPath.c_str()) == 0) {
+            flags |= MF_CHECKED;
+        }
+        AppendMenuW(menu, flags, static_cast<UINT_PTR>(i + 1), EscapeAmpersands(entries[i].label).c_str());
+    }
+
+    POINT pt{m_seps[sepIndex].rect.left, m_seps[sepIndex].rect.bottom + 2};
+    ClientToScreen(m_hwnd, &pt);
+    const UINT cmd = TrackPopupMenu(
+        menu,
+        TPM_RETURNCMD | TPM_NONOTIFY | TPM_LEFTBUTTON,
+        pt.x,
+        pt.y,
+        0,
+        m_hwnd,
+        nullptr);
+    DestroyMenu(menu);
+
+    if (cmd > 0 && cmd <= entries.size() && m_callbacks.onNavigatePath) {
+        m_callbacks.onNavigatePath(entries[cmd - 1].path);
     }
 }
 
@@ -717,6 +842,18 @@ int NavBar::HitTestSegment(POINT pt) const noexcept {
     return -1;
 }
 
+int NavBar::HitTestSeparator(POINT pt) const noexcept {
+    if (m_editMode) {
+        return -1;
+    }
+    for (size_t i = 0; i < m_seps.size(); ++i) {
+        if (PtInRect(&m_seps[i].rect, pt)) {
+            return static_cast<int>(i);
+        }
+    }
+    return -1;
+}
+
 void NavBar::Paint(HDC hdc) {
     RECT rc{};
     GetClientRect(m_hwnd, &rc);
@@ -726,16 +863,18 @@ void NavBar::Paint(HDC hdc) {
         return;
     }
 
+    const ThemePalette& pal = GetThemePalette(m_darkMode);
+
     HDC memDc = CreateCompatibleDC(hdc);
     HBITMAP memBmp = CreateCompatibleBitmap(hdc, w, h);
     HGDIOBJ oldBmp = SelectObject(memDc, memBmp);
     HGDIOBJ oldFont = m_font ? SelectObject(memDc, m_font.get()) : nullptr;
 
-    HBRUSH bgBrush = CreateSolidBrush(RGB(255, 255, 255));
+    HBRUSH bgBrush = CreateSolidBrush(pal.barBg);
     FillRect(memDc, &rc, bgBrush);
     DeleteObject(bgBrush);
 
-    HPEN divPen = CreatePen(PS_SOLID, 1, RGB(218, 220, 224));
+    HPEN divPen = CreatePen(PS_SOLID, 1, pal.barDivider);
     HGDIOBJ oldPen = SelectObject(memDc, divPen);
     MoveToEx(memDc, 0, h - 1, nullptr);
     LineTo(memDc, w, h - 1);
@@ -743,15 +882,15 @@ void NavBar::Paint(HDC hdc) {
     DeleteObject(divPen);
 
     SetBkMode(memDc, TRANSPARENT);
-    const COLORREF kEnabledIconColor = RGB(45, 48, 52);
-    const COLORREF kDisabledIconColor = RGB(185, 189, 194);
+    const COLORREF kEnabledIconColor = pal.iconEnabled;
+    const COLORREF kDisabledIconColor = pal.iconDisabled;
 
     auto drawIconButton = [&](ButtonId id, const wchar_t* glyph, HFONT font, COLORREF enabledColor) {
         const size_t idx = static_cast<size_t>(id);
         RECT br = m_buttonRects[idx];
         const bool enabled = IsButtonEnabled(id);
         if (enabled && m_hoverButton == static_cast<int>(id)) {
-            HBRUSH hoverBrush = CreateSolidBrush(RGB(229, 234, 240));
+            HBRUSH hoverBrush = CreateSolidBrush(pal.btnHoverBg);
             FillRect(memDc, &br, hoverBrush);
             DeleteObject(hoverBrush);
         }
@@ -773,7 +912,7 @@ void NavBar::Paint(HDC hdc) {
 
     if (m_dividerX > 0) {
         const RECT& refRc = m_buttonRects[static_cast<size_t>(ButtonId::Refresh)];
-        HPEN sepPen = CreatePen(PS_SOLID, 1, RGB(218, 220, 224));
+        HPEN sepPen = CreatePen(PS_SOLID, 1, pal.barDivider);
         HGDIOBJ prevSepPen = SelectObject(memDc, sepPen);
         MoveToEx(memDc, m_dividerX, refRc.top + Scale(4), nullptr);
         LineTo(memDc, m_dividerX, refRc.bottom - Scale(4));
@@ -787,8 +926,8 @@ void NavBar::Paint(HDC hdc) {
         SelectObject(memDc, m_font.get());
     }
 
-    const COLORREF boxFill = m_editMode ? RGB(255, 255, 255) : RGB(241, 243, 244);
-    const COLORREF boxBorder = m_editMode ? RGB(26, 115, 232) : RGB(218, 220, 224);
+    const COLORREF boxFill = m_editMode ? pal.addrEditBg : pal.addrBg;
+    const COLORREF boxBorder = m_editMode ? pal.addrFocusBorder : pal.addrBorder;
     HBRUSH addrBrush = CreateSolidBrush(boxFill);
     HPEN addrPen = CreatePen(PS_SOLID, 1, boxBorder);
     HGDIOBJ prevBrush = SelectObject(memDc, addrBrush);
@@ -803,18 +942,23 @@ void NavBar::Paint(HDC hdc) {
     if (!m_editMode) {
         if (m_hasOverflowSegments && !IsRectEmpty(&m_overflowSegRect)) {
             if (m_hoverOverflowSeg) {
-                HBRUSH segHover = CreateSolidBrush(RGB(220, 224, 230));
+                HBRUSH segHover = CreateSolidBrush(pal.btnHoverBg);
                 FillRect(memDc, &m_overflowSegRect, segHover);
                 DeleteObject(segHover);
             }
             RECT ovRc = m_overflowSegRect;
-            SetTextColor(memDc, RGB(95, 99, 104));
+            SetTextColor(memDc, pal.textSecondary);
             DrawTextW(memDc, L"\u00AB", 1, &ovRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
         }
 
-        for (const auto& sepRc : m_sepRects) {
-            RECT sr = sepRc;
-            SetTextColor(memDc, RGB(128, 134, 139));
+        for (size_t s = 0; s < m_seps.size(); ++s) {
+            RECT sr = m_seps[s].rect;
+            if (static_cast<int>(s) == m_hoverSep) {
+                HBRUSH sepHover = CreateSolidBrush(pal.btnHoverBg);
+                FillRect(memDc, &sr, sepHover);
+                DeleteObject(sepHover);
+            }
+            SetTextColor(memDc, pal.textSecondary);
             DrawTextW(memDc, L"\u203A", 1, &sr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
         }
 
@@ -822,14 +966,14 @@ void NavBar::Paint(HDC hdc) {
             const auto& seg = m_segments[i];
             if (IsRectEmpty(&seg.rect)) continue;
             if (static_cast<int>(i) == m_hoverSegment) {
-                HBRUSH segHover = CreateSolidBrush(RGB(220, 224, 230));
+                HBRUSH segHover = CreateSolidBrush(pal.btnHoverBg);
                 FillRect(memDc, &seg.rect, segHover);
                 DeleteObject(segHover);
             }
             RECT tr = seg.rect;
             tr.left += Scale(4);
             tr.right -= Scale(4);
-            SetTextColor(memDc, (i + 1 == m_segments.size()) ? RGB(32, 33, 36) : RGB(80, 84, 90));
+            SetTextColor(memDc, (i + 1 == m_segments.size()) ? pal.textPrimary : pal.textSecondary);
             DrawTextW(
                 memDc,
                 seg.label.c_str(),
@@ -842,20 +986,48 @@ void NavBar::Paint(HDC hdc) {
     // Bookmark star inside right end of address box
     RECT starRc = m_buttonRects[static_cast<size_t>(ButtonId::Star)];
     if (m_hoverButton == static_cast<int>(ButtonId::Star)) {
-        HBRUSH starHover = CreateSolidBrush(RGB(224, 227, 231));
+        HBRUSH starHover = CreateSolidBrush(pal.btnHoverBg);
         FillRect(memDc, &starRc, starHover);
         DeleteObject(starHover);
     }
     if (mainIconFont) {
         SelectObject(memDc, mainIconFont);
     }
-    SetTextColor(memDc, m_bookmarked ? RGB(244, 180, 0) : RGB(95, 99, 104));
+    SetTextColor(memDc, m_bookmarked ? pal.starActive : pal.textSecondary);
     DrawTextW(
         memDc,
         m_bookmarked ? kGlyphStarSolid : kGlyphStarOutline,
         1,
         &starRc,
         DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+
+    // Split View button (custom crisp 2-pane vector icon)
+    {
+        const RECT& splitRc = m_buttonRects[static_cast<size_t>(ButtonId::SplitView)];
+        const bool hov = (m_hoverButton == static_cast<int>(ButtonId::SplitView));
+        if (m_splitViewActive) {
+            HBRUSH actBr = CreateSolidBrush(pal.accentFill);
+            FillRect(memDc, &splitRc, actBr);
+            DeleteObject(actBr);
+        } else if (hov) {
+            HBRUSH hovBr = CreateSolidBrush(pal.btnHoverBg);
+            FillRect(memDc, &splitRc, hovBr);
+            DeleteObject(hovBr);
+        }
+        const int cx = (splitRc.left + splitRc.right) / 2;
+        const int cy = (splitRc.top + splitRc.bottom) / 2;
+        const int hw = Scale(7);
+        const int hh = Scale(5);
+        HPEN spPen = CreatePen(PS_SOLID, std::max(1, Scale(1)), m_splitViewActive ? pal.accent : kEnabledIconColor);
+        HGDIOBJ spOldPen = SelectObject(memDc, spPen);
+        HGDIOBJ spOldBr = SelectObject(memDc, GetStockObject(NULL_BRUSH));
+        Rectangle(memDc, cx - hw, cy - hh, cx + hw + 1, cy + hh + 1);
+        MoveToEx(memDc, cx, cy - hh, nullptr);
+        LineTo(memDc, cx, cy + hh + 1);
+        SelectObject(memDc, spOldBr);
+        SelectObject(memDc, spOldPen);
+        DeleteObject(spPen);
+    }
 
     // Settings menu button
     drawIconButton(ButtonId::Menu, kGlyphMore, mainIconFont, kEnabledIconColor);
@@ -876,9 +1048,10 @@ LRESULT NavBar::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
         return 1;
 
     case WM_CTLCOLOREDIT: {
+        const ThemePalette& pal = GetThemePalette(m_darkMode);
         HDC editDc = reinterpret_cast<HDC>(wParam);
-        SetTextColor(editDc, RGB(32, 33, 36));
-        SetBkColor(editDc, RGB(255, 255, 255));
+        SetTextColor(editDc, pal.textPrimary);
+        SetBkColor(editDc, pal.addrEditBg);
         return reinterpret_cast<LRESULT>(m_editBrush.get());
     }
 
@@ -899,12 +1072,15 @@ LRESULT NavBar::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
         POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
         const int hitBtn = HitTestButton(pt);
         const int hitSeg = (hitBtn < 0) ? HitTestSegment(pt) : -1;
-        const bool hitOv = (!m_editMode && hitBtn < 0 && hitSeg < 0 && m_hasOverflowSegments &&
-                            PtInRect(&m_overflowSegRect, pt));
+        const int hitSep = (hitBtn < 0 && hitSeg < 0) ? HitTestSeparator(pt) : -1;
+        const bool hitOv = (!m_editMode && hitBtn < 0 && hitSeg < 0 && hitSep < 0 &&
+                            m_hasOverflowSegments && PtInRect(&m_overflowSegRect, pt));
         UpdateTooltip(hitBtn);
-        if (hitBtn != m_hoverButton || hitSeg != m_hoverSegment || hitOv != m_hoverOverflowSeg) {
+        if (hitBtn != m_hoverButton || hitSeg != m_hoverSegment ||
+            hitSep != m_hoverSep || hitOv != m_hoverOverflowSeg) {
             m_hoverButton = hitBtn;
             m_hoverSegment = hitSeg;
+            m_hoverSep = hitSep;
             m_hoverOverflowSeg = hitOv;
             InvalidateRect(m_hwnd, nullptr, FALSE);
         }
@@ -914,9 +1090,10 @@ LRESULT NavBar::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
     case WM_MOUSELEAVE:
         m_trackingMouse = false;
         UpdateTooltip(-1);
-        if (m_hoverButton != -1 || m_hoverSegment != -1 || m_hoverOverflowSeg) {
+        if (m_hoverButton != -1 || m_hoverSegment != -1 || m_hoverSep != -1 || m_hoverOverflowSeg) {
             m_hoverButton = -1;
             m_hoverSegment = -1;
+            m_hoverSep = -1;
             m_hoverOverflowSeg = false;
             InvalidateRect(m_hwnd, nullptr, FALSE);
         }
@@ -961,6 +1138,10 @@ LRESULT NavBar::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                 ExitEditMode(false);
                 if (m_callbacks.onNewFolder) m_callbacks.onNewFolder();
                 return 0;
+            case ButtonId::SplitView:
+                ExitEditMode(false);
+                if (m_callbacks.onToggleSplitView) m_callbacks.onToggleSplitView();
+                return 0;
             case ButtonId::Star:
                 if (m_callbacks.onToggleBookmark) m_callbacks.onToggleBookmark();
                 return 0;
@@ -980,6 +1161,11 @@ LRESULT NavBar::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
         if (!m_editMode && PtInRect(&m_addressBoxRect, pt)) {
             if (m_hasOverflowSegments && PtInRect(&m_overflowSegRect, pt)) {
                 ShowOverflowBreadcrumbsMenu();
+                return 0;
+            }
+            const int sepIdx = HitTestSeparator(pt);
+            if (sepIdx >= 0) {
+                ShowSubfoldersMenu(static_cast<size_t>(sepIdx));
                 return 0;
             }
             const int segIdx = HitTestSegment(pt);

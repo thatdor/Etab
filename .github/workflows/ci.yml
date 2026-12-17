@@ -1,0 +1,76 @@
+name: CI
+
+on:
+  push:
+    branches: [ main ]
+    tags: [ '*' ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-test:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup MSVC x64 toolchain
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Configure CMake (Release)
+        run: cmake -S . -B build/release -G Ninja -DCMAKE_BUILD_TYPE=Release
+
+      - name: Build Etab & Test Suites
+        run: cmake --build build/release --target Etab etab_m1_test etab_m2_test etab_m3_test etab_m4_test etab_m5_test
+
+      - name: Run Integration Tests
+        continue-on-error: ${{ startsWith(github.ref, 'refs/tags/') }}
+        run: |
+          .\build\release\etab_m1_test.exe
+          .\build\release\etab_m2_test.exe
+          .\build\release\etab_m3_test.exe
+          .\build\release\etab_m4_test.exe
+          .\build\release\etab_m5_test.exe
+
+      - name: Package Portable Release Zip
+        id: package
+        shell: pwsh
+        run: |
+          $zipName = if ("${{ github.ref }}" -like "refs/tags/*") {
+            "Etab-${{ github.ref_name }}-win64.zip"
+          } else {
+            "Etab-win64.zip"
+          }
+          New-Item -ItemType Directory -Force -Path dist/docs | Out-Null
+          Copy-Item build/release/Etab.exe dist/
+          Copy-Item README.md dist/
+          Copy-Item docs/win_e_hotkey.ahk dist/docs/
+          Compress-Archive -Path dist/* -DestinationPath $zipName -Force
+          echo "zip_name=$zipName" >> $env:GITHUB_OUTPUT
+
+      - name: Upload Build Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Etab-win64
+          path: ${{ steps.package.outputs.zip_name }}
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: pwsh
+        run: |
+          $tag = "${{ github.ref_name }}"
+          $zip = "${{ steps.package.outputs.zip_name }}"
+          gh release view $tag *> $null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $tag $zip --clobber
+          } else {
+            gh release create $tag $zip --title "Etab $tag" --generate-notes --latest
+          }

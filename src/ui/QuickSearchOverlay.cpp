@@ -1,5 +1,8 @@
 #include "ui/QuickSearchOverlay.h"
 
+#include "app/I18n.h"
+#include "ui/Theme.h"
+
 #include <windowsx.h>
 
 #include <algorithm>
@@ -11,8 +14,11 @@ namespace {
 
 constexpr wchar_t kQuickSearchClassName[] = L"EtabQuickSearchOverlay";
 constexpr UINT kMsgIconReady = WM_APP + 24;
+constexpr UINT kMsgDeepSearchReady = WM_APP + 25;
+constexpr UINT_PTR kDeepSearchDebounceTimerId = 501;
 
-constexpr int kPanelWidthDip = 340;
+constexpr int kPanelWidthDip = 360;
+constexpr int kDeepPanelWidthDip = 460;
 constexpr int kRowHeightDip = 28;
 constexpr int kMaxVisibleRows = 8;
 constexpr int kInputBarHeightDip = 34;
@@ -28,86 +34,104 @@ std::wstring ToLowerStr(std::wstring_view sv) {
     return out;
 }
 
-bool IsBoundaryChar(wchar_t ch) noexcept {
-    return ch == L' ' || ch == L'_' || ch == L'-' || ch == L'.' ||
-           ch == L'(' || ch == L'[' || ch == L'/' || ch == L'\\';
+bool TryParseDeepQuery(std::wstring_view query, std::wstring& outDeepQuery) {
+    size_t i = 0;
+    while (i < query.size() && std::iswspace(query[i])) {
+        ++i;
+    }
+    if (i >= query.size()) {
+        return false;
+    }
+    if (query[i] == L'/') {
+        ++i;
+        while (i < query.size() && std::iswspace(query[i])) ++i;
+        outDeepQuery.assign(query.substr(i));
+        return true;
+    }
+    if (query.size() - i >= 3 &&
+        (query[i] == L'e' || query[i] == L'E') &&
+        (query[i + 1] == L'v' || query[i + 1] == L'V') &&
+        query[i + 2] == L':') {
+        i += 3;
+        while (i < query.size() && std::iswspace(query[i])) ++i;
+        outDeepQuery.assign(query.substr(i));
+        return true;
+    }
+    return false;
 }
 
-char Gb2312InitialForChar(wchar_t ch) noexcept {
-    if (ch < 0x4E00 || ch > 0x9FFF) {
-        return '\0';
+void DrawHighlightedText(HDC hdc,
+                         const std::wstring& text,
+                         const RECT& rc,
+                         HFONT normalFont,
+                         HFONT boldFont,
+                         COLORREF normalColor,
+                         COLORREF highlightColor,
+                         COLORREF highlightBg,
+                         const std::vector<std::pair<size_t, size_t>>& ranges) {
+    if (text.empty() || rc.right <= rc.left) {
+        return;
     }
-    char gb[4]{};
-    const int bytes = WideCharToMultiByte(936, 0, &ch, 1, gb, sizeof(gb), nullptr, nullptr);
-    if (bytes != 2) {
-        return '\0';
+    if (ranges.empty()) {
+        if (normalFont) SelectObject(hdc, normalFont);
+        SetTextColor(hdc, normalColor);
+        DrawTextW(
+            hdc,
+            text.c_str(),
+            static_cast<int>(text.size()),
+            const_cast<RECT*>(&rc),
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+        return;
     }
-    const uint16_t code =
-        (static_cast<uint16_t>(static_cast<uint8_t>(gb[0])) << 8) |
-        static_cast<uint16_t>(static_cast<uint8_t>(gb[1]));
 
-    struct Boundary {
-        uint16_t minCode;
-        char letter;
+    const int savedDc = SaveDC(hdc);
+    IntersectClipRect(hdc, rc.left, rc.top, rc.right, rc.bottom);
+
+    int curX = rc.left;
+    size_t pos = 0;
+
+    auto drawSeg = [&](size_t start, size_t end, bool highlighted) {
+        if (start >= end || start >= text.size() || curX >= rc.right) return;
+        end = std::min(end, text.size());
+        const std::wstring_view seg(text.data() + start, end - start);
+        SelectObject(hdc, highlighted && boldFont ? boldFont : normalFont);
+
+        RECT measureRc{};
+        DrawTextW(hdc, seg.data(), static_cast<int>(seg.size()), &measureRc, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
+        const int segW = measureRc.right - measureRc.left;
+        RECT segRc{curX, rc.top, curX + segW, rc.bottom};
+
+        if (highlighted) {
+            RECT pillRc{curX, rc.top + 4, std::min<int>(rc.right, curX + segW), rc.bottom - 4};
+            HBRUSH hb = CreateSolidBrush(highlightBg);
+            FillRect(hdc, &pillRc, hb);
+            DeleteObject(hb);
+            SetTextColor(hdc, highlightColor);
+        } else {
+            SetTextColor(hdc, normalColor);
+        }
+        DrawTextW(hdc, seg.data(), static_cast<int>(seg.size()), &segRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        curX += segW;
     };
-    static constexpr Boundary kBoundaries[] = {
-        {0xB0A1, 'a'}, {0xB0C5, 'b'}, {0xB2C1, 'c'}, {0xB4EE, 'd'},
-        {0xB6EA, 'e'}, {0xB7A2, 'f'}, {0xB8C1, 'g'}, {0xB9FE, 'h'},
-        {0xBBF7, 'j'}, {0xBFA6, 'k'}, {0xC0AC, 'l'}, {0xC2E8, 'm'},
-        {0xC4C3, 'n'}, {0xC5B6, 'o'}, {0xC5BE, 'p'}, {0xC6DA, 'q'},
-        {0xC8BB, 'r'}, {0xC8F6, 's'}, {0xCBFA, 't'}, {0xCDDA, 'w'},
-        {0xCEF4, 'x'}, {0xD1B9, 'y'}, {0xD4D1, 'z'},
-    };
 
-    if (code < 0xB0A1 || code > 0xD7F9) {
-        return '\0';
-    }
-    for (size_t i = std::size(kBoundaries); i-- > 0;) {
-        if (code >= kBoundaries[i].minCode) {
-            return kBoundaries[i].letter;
+    for (const auto& [rs, re] : ranges) {
+        if (rs > pos) {
+            drawSeg(pos, rs, false);
         }
+        drawSeg(std::max(pos, rs), re, true);
+        pos = std::max(pos, re);
     }
-    return '\0';
-}
-
-int ScoreSingleToken(std::wstring_view token, std::wstring_view target) noexcept {
-    if (token.empty()) {
-        return 1;
-    }
-    const size_t pos = target.find(token);
-    if (pos != std::wstring_view::npos) {
-        if (pos == 0) {
-            return 1000;
-        }
-        if (IsBoundaryChar(target[pos - 1])) {
-            return 700 - static_cast<int>(std::min<size_t>(pos, 200));
-        }
-        return 500 - static_cast<int>(std::min<size_t>(pos, 300));
+    if (pos < text.size()) {
+        drawSeg(pos, text.size(), false);
     }
 
-    // Ordered subsequence match
-    size_t ti = 0;
-    size_t firstIdx = std::wstring_view::npos;
-    size_t lastIdx = 0;
-    for (size_t i = 0; i < target.size() && ti < token.size(); ++i) {
-        if (target[i] == token[ti]) {
-            if (firstIdx == std::wstring_view::npos) {
-                firstIdx = i;
-            }
-            lastIdx = i;
-            ++ti;
-        }
-    }
-    if (ti == token.size() && firstIdx != std::wstring_view::npos) {
-        const size_t span = lastIdx - firstIdx + 1;
-        return 250 - static_cast<int>(std::min<size_t>(span, 200));
-    }
-    return 0;
+    RestoreDC(hdc, savedDc);
 }
 
 }  // namespace
 
 QuickSearchOverlay::~QuickSearchOverlay() {
+    CancelDeepSearch();
     if (m_hwnd && IsWindow(m_hwnd)) {
         DestroyWindow(m_hwnd);
     }
@@ -120,67 +144,14 @@ int QuickSearchOverlay::Scale(int dip) const noexcept {
 }
 
 std::wstring QuickSearchOverlay::BuildPinyinInitials(std::wstring_view text) {
-    std::wstring out;
-    out.reserve(text.size());
-    for (wchar_t ch : text) {
-        if (ch < 0x80) {
-            out.push_back(static_cast<wchar_t>(std::towlower(ch)));
-            continue;
-        }
-        const char initial = Gb2312InitialForChar(ch);
-        if (initial != '\0') {
-            out.push_back(static_cast<wchar_t>(initial));
-        } else {
-            out.push_back(static_cast<wchar_t>(std::towlower(ch)));
-        }
-    }
-    return out;
+    return etab::BuildPinyinInitials(text);
 }
 
 int QuickSearchOverlay::ScoreMatch(std::wstring_view queryLower,
                                    std::wstring_view nameLower,
                                    std::wstring_view pinyinLower,
                                    bool isFolder) {
-    size_t start = 0;
-    while (start < queryLower.size() && std::iswspace(queryLower[start])) {
-        ++start;
-    }
-    size_t end = queryLower.size();
-    while (end > start && std::iswspace(queryLower[end - 1])) {
-        --end;
-    }
-    if (start >= end) {
-        return isFolder ? 2 : 1;
-    }
-
-    int totalScore = 0;
-    size_t i = start;
-    while (i < end) {
-        while (i < end && std::iswspace(queryLower[i])) {
-            ++i;
-        }
-        if (i >= end) {
-            break;
-        }
-        size_t j = i;
-        while (j < end && !std::iswspace(queryLower[j])) {
-            ++j;
-        }
-        const std::wstring_view token = queryLower.substr(i, j - i);
-        const int nameScore = ScoreSingleToken(token, nameLower);
-        const int pinyinScore = pinyinLower.empty() ? 0 : ScoreSingleToken(token, pinyinLower);
-        const int best = std::max(nameScore, pinyinScore > 0 ? pinyinScore - 10 : 0);
-        if (best <= 0) {
-            return 0;
-        }
-        totalScore += best;
-        i = j;
-    }
-
-    // Gentle tie-breakers: shorter names and folders rank slightly higher.
-    totalScore += isFolder ? 8 : 0;
-    totalScore -= static_cast<int>(std::min<size_t>(nameLower.size(), 60)) / 4;
-    return std::max(1, totalScore);
+    return etab::ScoreFuzzyMatch(queryLower, nameLower, pinyinLower, isFolder);
 }
 
 void QuickSearchOverlay::EnsureClassRegistered(HINSTANCE hInst) {
@@ -233,6 +204,10 @@ void QuickSearchOverlay::RebuildFonts() {
     wcscpy_s(lf.lfFaceName, L"Segoe UI");
     m_font.reset(CreateFontIndirectW(&lf));
 
+    lf.lfWeight = FW_SEMIBOLD;
+    m_boldFont.reset(CreateFontIndirectW(&lf));
+
+    lf.lfWeight = FW_NORMAL;
     lf.lfHeight = -MulDiv(8, static_cast<int>(m_dpi), 72);
     m_badgeFont.reset(CreateFontIndirectW(&lf));
 
@@ -249,6 +224,19 @@ void QuickSearchOverlay::RebuildFonts() {
     }
 }
 
+void QuickSearchOverlay::SetDarkMode(bool dark) {
+    if (m_darkMode != dark) {
+        m_darkMode = dark;
+        m_editBgBrush.reset(CreateSolidBrush(GetThemePalette(m_darkMode).popupInputBg));
+        if (m_editHwnd && IsWindow(m_editHwnd)) {
+            InvalidateRect(m_editHwnd, nullptr, TRUE);
+        }
+        if (m_hwnd && IsWindow(m_hwnd)) {
+            InvalidateRect(m_hwnd, nullptr, FALSE);
+        }
+    }
+}
+
 bool QuickSearchOverlay::Show(HWND ownerHwnd,
                               const RECT& viewBoundsScreen,
                               UINT dpi,
@@ -256,10 +244,13 @@ bool QuickSearchOverlay::Show(HWND ownerHwnd,
                               std::vector<ViewItemEntry> items,
                               std::wstring initialQuery,
                               bool closeOnEmptyBackspace,
-                              QuickSearchCallbacks callbacks) {
+                              QuickSearchCallbacks callbacks,
+                              std::wstring scopeFolderPath) {
     if (!ownerHwnd || !IsWindow(ownerHwnd)) {
         return false;
     }
+
+    CancelDeepSearch();
 
     m_ownerHwnd = ownerHwnd;
     m_dpi = dpi ? dpi : 96;
@@ -267,7 +258,9 @@ bool QuickSearchOverlay::Show(HWND ownerHwnd,
     m_iconCache = iconCache;
     m_closeOnEmptyBackspace = closeOnEmptyBackspace;
     m_callbacks = std::move(callbacks);
+    m_scopeFolderPath = std::move(scopeFolderPath);
     m_hoverRow = -1;
+    m_deepItems.clear();
 
     m_items = std::move(items);
     m_itemMeta.clear();
@@ -275,14 +268,14 @@ bool QuickSearchOverlay::Show(HWND ownerHwnd,
     for (const auto& item : m_items) {
         m_itemMeta.push_back(IndexedItemMeta{
             .lowerName = ToLowerStr(item.displayName),
-            .pinyinInitials = BuildPinyinInitials(item.displayName),
+            .pinyin = BuildPinyinText(item.displayName),
         });
     }
 
     const HINSTANCE hInst = GetModuleHandleW(nullptr);
     EnsureClassRegistered(hInst);
     if (!m_editBgBrush) {
-        m_editBgBrush.reset(CreateSolidBrush(RGB(249, 250, 252)));
+        m_editBgBrush.reset(CreateSolidBrush(GetThemePalette(m_darkMode).popupInputBg));
     }
     RebuildFonts();
 
@@ -347,8 +340,29 @@ bool QuickSearchOverlay::Show(HWND ownerHwnd,
     return true;
 }
 
+void QuickSearchOverlay::AppendItems(std::vector<ViewItemEntry> extraItems) {
+    if (extraItems.empty()) {
+        return;
+    }
+    m_items.reserve(m_items.size() + extraItems.size());
+    m_itemMeta.reserve(m_items.size() + extraItems.size());
+    for (auto& item : extraItems) {
+        m_itemMeta.push_back(IndexedItemMeta{
+            .lowerName = ToLowerStr(item.displayName),
+            .pinyin = BuildPinyinText(item.displayName),
+        });
+        m_items.push_back(std::move(item));
+    }
+    if (!m_deepSearchMode && IsOpen()) {
+        Refilter();
+        UpdateWindowGeometry();
+        InvalidateRect(m_hwnd, nullptr, FALSE);
+    }
+}
+
 void QuickSearchOverlay::Hide(bool restoreViewFocus) {
     const bool wasOpen = IsOpen();
+    CancelDeepSearch();
     m_suppressDeactivate = true;
     m_trackingMouse = false;
     m_hoverRow = -1;
@@ -396,10 +410,11 @@ void QuickSearchOverlay::SetQueryForTest(const std::wstring& query) {
 }
 
 std::wstring QuickSearchOverlay::SelectedMatchName() const {
+    const auto& src = m_deepSearchMode ? m_deepItems : m_items;
     if (m_selectedIndex < m_matches.size()) {
         const size_t idx = m_matches[m_selectedIndex].itemIndex;
-        if (idx < m_items.size()) {
-            return m_items[idx].displayName;
+        if (idx < src.size()) {
+            return src[idx].displayName;
         }
     }
     return {};
@@ -430,20 +445,97 @@ void QuickSearchOverlay::MoveSelection(int delta) {
     NotifyHighlightChanged();
 }
 
+void QuickSearchOverlay::CancelDeepSearch() {
+    if (m_hwnd && IsWindow(m_hwnd)) {
+        KillTimer(m_hwnd, kDeepSearchDebounceTimerId);
+    }
+    ++m_deepGeneration;
+    m_deepCancel.store(true, std::memory_order_release);
+    if (m_deepThread.joinable()) {
+        m_deepThread.join();
+    }
+    m_deepSearching = false;
+    m_pendingDeepQuery.clear();
+}
+
+void QuickSearchOverlay::ScheduleDeepSearch(const std::wstring& deepQuery) {
+    CancelDeepSearch();
+    m_deepItems.clear();
+    m_matches.clear();
+    m_selectedIndex = 0;
+    m_scrollOffset = 0;
+
+    if (deepQuery.empty()) {
+        m_deepSearching = false;
+        return;
+    }
+    m_deepSearching = true;
+    m_pendingDeepQuery = deepQuery;
+    if (m_hwnd && IsWindow(m_hwnd)) {
+        SetTimer(m_hwnd, kDeepSearchDebounceTimerId, 120, nullptr);
+    }
+}
+
+void QuickSearchOverlay::StartDeepSearchThread(uint64_t gen, std::wstring deepQuery) {
+    m_deepCancel.store(true, std::memory_order_release);
+    if (m_deepThread.joinable()) {
+        m_deepThread.join();
+    }
+    m_deepCancel.store(false, std::memory_order_release);
+    HWND targetHwnd = m_hwnd;
+    std::wstring scope = m_scopeFolderPath;
+
+    m_deepThread = std::thread([this, gen, deepQuery = std::move(deepQuery), scope = std::move(scope), targetHwnd]() {
+        std::vector<DeepSearchResult> results;
+        bool usedEv = false;
+        if (IsEverythingRunning()) {
+            usedEv = QueryEverything(deepQuery, scope, 120, results, 450);
+        }
+        if (!usedEv && !m_deepCancel.load(std::memory_order_acquire)) {
+            results = RecursiveLocalSearch(scope, deepQuery, m_deepCancel, 120, 6);
+        }
+        if (m_deepCancel.load(std::memory_order_acquire)) {
+            return;
+        }
+        {
+            std::lock_guard<std::mutex> lock(m_deepMutex);
+            m_readyDeepGen = gen;
+            m_readyUsedEverything = usedEv;
+            m_readyDeepResults = std::move(results);
+        }
+        if (targetHwnd && IsWindow(targetHwnd)) {
+            PostMessageW(targetHwnd, kMsgDeepSearchReady, static_cast<WPARAM>(gen), 0);
+        }
+    });
+}
+
 void QuickSearchOverlay::Refilter() {
+    std::wstring deepQuery;
+    if (TryParseDeepQuery(m_query, deepQuery)) {
+        m_deepSearchMode = true;
+        ScheduleDeepSearch(deepQuery);
+        return;
+    }
+
+    if (m_deepSearchMode) {
+        CancelDeepSearch();
+        m_deepItems.clear();
+        m_deepSearchMode = false;
+    }
+
     m_matches.clear();
     m_selectedIndex = 0;
     m_scrollOffset = 0;
 
     const std::wstring queryLower = ToLowerStr(m_query);
     for (size_t i = 0; i < m_items.size(); ++i) {
-        const int score = ScoreMatch(
+        const FuzzyMatchResult mr = MatchWithHighlights(
             queryLower,
             m_itemMeta[i].lowerName,
-            m_itemMeta[i].pinyinInitials,
+            m_itemMeta[i].pinyin,
             m_items[i].isFolder);
-        if (score > 0) {
-            m_matches.push_back(MatchEntry{i, score});
+        if (mr.score > 0) {
+            m_matches.push_back(MatchEntry{i, mr.score, mr.highlightRanges});
         }
     }
 
@@ -458,7 +550,7 @@ void QuickSearchOverlay::Refilter() {
 }
 
 void QuickSearchOverlay::NotifyHighlightChanged() {
-    if (m_matches.empty() || m_selectedIndex >= m_matches.size()) {
+    if (m_deepSearchMode || m_matches.empty() || m_selectedIndex >= m_matches.size()) {
         return;
     }
     const size_t idx = m_matches[m_selectedIndex].itemIndex;
@@ -472,10 +564,19 @@ void QuickSearchOverlay::TriggerSelected(bool locateOnly) {
         return;
     }
     const size_t idx = m_matches[m_selectedIndex].itemIndex;
-    if (idx >= m_items.size()) {
+    auto& src = m_deepSearchMode ? m_deepItems : m_items;
+    if (idx >= src.size()) {
         return;
     }
-    ViewItemEntry chosen = std::move(m_items[idx]);
+    ViewItemEntry chosen = std::move(src[idx]);
+    if (m_deepSearchMode && locateOnly && !chosen.fullPath.empty()) {
+        auto cb = m_callbacks.onDeepLocatePath;
+        Hide(false);
+        if (cb) {
+            cb(chosen.fullPath);
+        }
+        return;
+    }
     auto cb = locateOnly ? m_callbacks.onLocateItem : m_callbacks.onActivateItem;
     Hide(false);
     if (cb) {
@@ -488,10 +589,11 @@ void QuickSearchOverlay::CopySelectedPath() {
         return;
     }
     const size_t idx = m_matches[m_selectedIndex].itemIndex;
-    if (idx >= m_items.size()) {
+    auto& src = m_deepSearchMode ? m_deepItems : m_items;
+    if (idx >= src.size()) {
         return;
     }
-    ViewItemEntry chosen = std::move(m_items[idx]);
+    ViewItemEntry chosen = std::move(src[idx]);
     auto cb = m_callbacks.onCopyItemPath;
     Hide(true);
     if (cb) {
@@ -504,13 +606,14 @@ void QuickSearchOverlay::UpdateWindowGeometry() {
         return;
     }
 
+    const int basePanelW = m_deepSearchMode ? kDeepPanelWidthDip : kPanelWidthDip;
     const int availW = std::max<int>(Scale(220), m_viewBoundsScreen.right - m_viewBoundsScreen.left - Scale(24));
-    const int width = std::min(Scale(kPanelWidthDip), availW);
+    const int width = std::min(Scale(basePanelW), availW);
     const int rowH = Scale(kRowHeightDip);
     const int inputH = Scale(kInputBarHeightDip);
 
-    const bool showEmptyHint = m_matches.empty() && !m_query.empty();
-    const size_t rows = showEmptyHint ? 1 : std::min<size_t>(m_matches.size(), kMaxVisibleRows);
+    const bool showStatusRow = m_matches.empty() && !m_query.empty();
+    const size_t rows = showStatusRow ? 1 : std::min<size_t>(m_matches.size(), kMaxVisibleRows);
     const int listH = rows > 0 ? (Scale(kListPadDip) * 2 + static_cast<int>(rows) * rowH + 1) : 0;
     const int totalH = listH + inputH;
 
@@ -542,7 +645,7 @@ void QuickSearchOverlay::UpdateWindowGeometry() {
     if (m_editHwnd && IsWindow(m_editHwnd)) {
         const int inputTop = listH;
         const int editLeft = Scale(30);
-        const int badgeReserve = Scale(68);
+        const int badgeReserve = Scale(m_deepSearchMode ? 94 : 74);
         const int editW = std::max(Scale(80), width - editLeft - badgeReserve);
         const int editH = Scale(18);
         const int editTop = inputTop + (inputH - editH) / 2;
@@ -576,12 +679,14 @@ void QuickSearchOverlay::Paint(HDC hdc) {
         return;
     }
 
+    const ThemePalette& pal = GetThemePalette(m_darkMode);
+
     HDC memDc = CreateCompatibleDC(hdc);
     HBITMAP memBmp = CreateCompatibleBitmap(hdc, w, h);
     HGDIOBJ oldBmp = SelectObject(memDc, memBmp);
     HGDIOBJ oldFont = m_font ? SelectObject(memDc, m_font.get()) : nullptr;
 
-    HBRUSH bgBrush = CreateSolidBrush(RGB(255, 255, 255));
+    HBRUSH bgBrush = CreateSolidBrush(pal.popupBg);
     FillRect(memDc, &rc, bgBrush);
     DeleteObject(bgBrush);
 
@@ -591,25 +696,40 @@ void QuickSearchOverlay::Paint(HDC hdc) {
 
     // Input bar background
     RECT inputRc{1, inputTop, w - 1, h - 1};
-    HBRUSH inputBg = CreateSolidBrush(RGB(249, 250, 252));
+    HBRUSH inputBg = CreateSolidBrush(pal.popupInputBg);
     FillRect(memDc, &inputRc, inputBg);
     DeleteObject(inputBg);
 
-    // Result rows (above input bar)
     const int rowH = Scale(kRowHeightDip);
     const int topPad = Scale(kListPadDip);
     const int iconSize = Scale(16);
+    const auto& srcItems = m_deepSearchMode ? m_deepItems : m_items;
 
     if (m_matches.empty() && !m_query.empty() && inputTop > rowH) {
         RECT emptyRc{Scale(12), topPad, w - Scale(12), topPad + rowH};
-        SetTextColor(memDc, RGB(128, 134, 142));
-        DrawTextW(memDc, L"无匹配项", -1, &emptyRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        SetTextColor(memDc, pal.textSecondary);
+        std::wstring msgText;
+        if (m_deepSearchMode) {
+            std::wstring dq;
+            TryParseDeepQuery(m_query, dq);
+            if (dq.empty()) {
+                msgText = Tr(L"输入关键词进行深层搜索 (/ 或 ev:)", L"Type keyword for deep search (/ or ev:)");
+            } else if (m_deepSearching) {
+                msgText = Tr(L"正在搜索子目录...", L"Searching...");
+            } else {
+                msgText = Tr(L"无匹配项", L"No matches");
+            }
+        } else {
+            msgText = Tr(L"无匹配项", L"No matches");
+        }
+        DrawTextW(memDc, msgText.c_str(), static_cast<int>(msgText.size()), &emptyRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
     } else if (!m_matches.empty()) {
         const size_t rows = std::min<size_t>(m_matches.size() - m_scrollOffset, kMaxVisibleRows);
         for (size_t r = 0; r < rows; ++r) {
             const size_t matchIdx = m_scrollOffset + r;
             const size_t itemIdx = m_matches[matchIdx].itemIndex;
-            const auto& item = m_items[itemIdx];
+            if (itemIdx >= srcItems.size()) continue;
+            const auto& item = srcItems[itemIdx];
 
             RECT rowRc{
                 Scale(4),
@@ -620,16 +740,16 @@ void QuickSearchOverlay::Paint(HDC hdc) {
             const bool isSelected = (matchIdx == m_selectedIndex);
             const bool isHover = (static_cast<int>(matchIdx) == m_hoverRow);
             if (isSelected) {
-                HBRUSH selBr = CreateSolidBrush(RGB(229, 241, 255));
+                HBRUSH selBr = CreateSolidBrush(pal.rowSelectBg);
                 FillRect(memDc, &rowRc, selBr);
                 DeleteObject(selBr);
 
                 RECT accentRc{rowRc.left, rowRc.top + Scale(4), rowRc.left + Scale(3), rowRc.bottom - Scale(4)};
-                HBRUSH accBr = CreateSolidBrush(RGB(0, 103, 192));
+                HBRUSH accBr = CreateSolidBrush(pal.accent);
                 FillRect(memDc, &accentRc, accBr);
                 DeleteObject(accBr);
             } else if (isHover) {
-                HBRUSH hovBr = CreateSolidBrush(RGB(242, 245, 249));
+                HBRUSH hovBr = CreateSolidBrush(pal.rowHoverBg);
                 FillRect(memDc, &rowRc, hovBr);
                 DeleteObject(hovBr);
             }
@@ -650,19 +770,48 @@ void QuickSearchOverlay::Paint(HDC hdc) {
             }
             textLeft += iconSize + Scale(8);
 
-            const int textRight = item.isFolder ? (rowRc.right - Scale(22)) : (rowRc.right - Scale(8));
-            RECT textRc{textLeft, rowRc.top, textRight, rowRc.bottom};
-            SetTextColor(memDc, RGB(32, 33, 36));
-            DrawTextW(
-                memDc,
-                item.displayName.c_str(),
-                static_cast<int>(item.displayName.size()),
-                &textRc,
-                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+            if (m_deepSearchMode && !item.parsingName.empty()) {
+                const int nameW = std::min<int>(Scale(190), (rowRc.right - textLeft) / 2);
+                RECT nameRc{textLeft, rowRc.top, textLeft + nameW, rowRc.bottom};
+                DrawHighlightedText(
+                    memDc,
+                    item.displayName,
+                    nameRc,
+                    m_font.get(),
+                    m_boldFont.get(),
+                    pal.textPrimary,
+                    pal.matchHighlightText,
+                    pal.matchHighlightBg,
+                    m_matches[matchIdx].highlightRanges);
 
-            if (item.isFolder) {
+                if (m_badgeFont) SelectObject(memDc, m_badgeFont.get());
+                RECT subRc{nameRc.right + Scale(8), rowRc.top, rowRc.right - Scale(8), rowRc.bottom};
+                SetTextColor(memDc, pal.textSecondary);
+                DrawTextW(
+                    memDc,
+                    item.parsingName.c_str(),
+                    static_cast<int>(item.parsingName.size()),
+                    &subRc,
+                    DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_PATH_ELLIPSIS | DT_NOPREFIX);
+            } else {
+                const int textRight = item.isFolder ? (rowRc.right - Scale(22)) : (rowRc.right - Scale(8));
+                RECT textRc{textLeft, rowRc.top, textRight, rowRc.bottom};
+                DrawHighlightedText(
+                    memDc,
+                    item.displayName,
+                    textRc,
+                    m_font.get(),
+                    m_boldFont.get(),
+                    pal.textPrimary,
+                    pal.matchHighlightText,
+                    pal.matchHighlightBg,
+                    m_matches[matchIdx].highlightRanges);
+            }
+
+            if (item.isFolder && !m_deepSearchMode) {
+                if (m_font) SelectObject(memDc, m_font.get());
                 RECT chevRc{rowRc.right - Scale(18), rowRc.top, rowRc.right - Scale(6), rowRc.bottom};
-                SetTextColor(memDc, RGB(128, 134, 142));
+                SetTextColor(memDc, pal.textSecondary);
                 DrawTextW(memDc, L"\u203A", 1, &chevRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
             }
         }
@@ -670,7 +819,7 @@ void QuickSearchOverlay::Paint(HDC hdc) {
 
     // Divider between list and input bar
     if (inputTop > 2) {
-        HPEN divPen = CreatePen(PS_SOLID, 1, RGB(224, 227, 232));
+        HPEN divPen = CreatePen(PS_SOLID, 1, pal.popupDivider);
         HGDIOBJ prevPen = SelectObject(memDc, divPen);
         MoveToEx(memDc, 1, inputTop - 1, nullptr);
         LineTo(memDc, w - 1, inputTop - 1);
@@ -683,17 +832,26 @@ void QuickSearchOverlay::Paint(HDC hdc) {
         SelectObject(memDc, m_iconFont.get());
     }
     RECT searchIconRc{Scale(6), inputTop, Scale(28), h - 1};
-    SetTextColor(memDc, RGB(95, 99, 104));
+    SetTextColor(memDc, m_deepSearchMode ? pal.accent : pal.textSecondary);
     DrawTextW(memDc, L"\uE721", 1, &searchIconRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 
-    // Match count badge on right of input bar
+    // Match count / Deep mode badge on right of input bar
     if (m_badgeFont) {
         SelectObject(memDc, m_badgeFont.get());
     }
-    const std::wstring badgeText =
-        std::to_wstring(m_matches.size()) + L" / " + std::to_wstring(m_items.size());
-    RECT badgeRc{w - Scale(66), inputTop, w - Scale(10), h - 1};
-    SetTextColor(memDc, RGB(128, 134, 142));
+    std::wstring badgeText;
+    if (m_deepSearchMode) {
+        if (m_deepSearching) {
+            badgeText = L"...";
+        } else {
+            const wchar_t* tag = m_deepUsedEverything ? L"EV " : Tr(L"递归 ", L"Tree ");
+            badgeText = std::wstring(tag) + std::to_wstring(m_matches.size());
+        }
+    } else {
+        badgeText = std::to_wstring(m_matches.size()) + L" / " + std::to_wstring(m_items.size());
+    }
+    RECT badgeRc{w - Scale(m_deepSearchMode ? 90 : 72), inputTop, w - Scale(10), h - 1};
+    SetTextColor(memDc, pal.textSecondary);
     DrawTextW(
         memDc,
         badgeText.c_str(),
@@ -702,7 +860,7 @@ void QuickSearchOverlay::Paint(HDC hdc) {
         DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 
     // Outer 1px border
-    HPEN borderPen = CreatePen(PS_SOLID, 1, RGB(190, 195, 204));
+    HPEN borderPen = CreatePen(PS_SOLID, 1, pal.popupBorder);
     HGDIOBJ prevPen = SelectObject(memDc, borderPen);
     HGDIOBJ prevBr = SelectObject(memDc, GetStockObject(NULL_BRUSH));
     Rectangle(memDc, 0, 0, w, h);
@@ -788,10 +946,67 @@ LRESULT QuickSearchOverlay::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam
     }
 
     case WM_CTLCOLOREDIT: {
+        const ThemePalette& pal = GetThemePalette(m_darkMode);
         HDC hdcEdit = reinterpret_cast<HDC>(wParam);
-        SetTextColor(hdcEdit, RGB(32, 33, 36));
-        SetBkColor(hdcEdit, RGB(249, 250, 252));
+        SetTextColor(hdcEdit, pal.textPrimary);
+        SetBkColor(hdcEdit, pal.popupInputBg);
         return reinterpret_cast<LRESULT>(m_editBgBrush.get());
+    }
+
+    case WM_TIMER:
+        if (wParam == kDeepSearchDebounceTimerId) {
+            KillTimer(m_hwnd, kDeepSearchDebounceTimerId);
+            if (m_deepSearchMode && !m_pendingDeepQuery.empty()) {
+                StartDeepSearchThread(++m_deepGeneration, m_pendingDeepQuery);
+            }
+            return 0;
+        }
+        break;
+
+    case kMsgDeepSearchReady: {
+        const uint64_t gen = static_cast<uint64_t>(wParam);
+        if (gen != m_deepGeneration || !m_deepSearchMode) {
+            return 0;
+        }
+        std::vector<DeepSearchResult> ready;
+        bool usedEv = false;
+        {
+            std::lock_guard<std::mutex> lock(m_deepMutex);
+            if (m_readyDeepGen != gen) {
+                return 0;
+            }
+            usedEv = m_readyUsedEverything;
+            ready = std::move(m_readyDeepResults);
+        }
+        m_deepSearching = false;
+        m_deepUsedEverything = usedEv;
+        m_deepItems.clear();
+        m_matches.clear();
+        m_selectedIndex = 0;
+        m_scrollOffset = 0;
+
+        std::wstring deepQuery;
+        TryParseDeepQuery(m_query, deepQuery);
+        const std::wstring dqLower = ToLowerStr(deepQuery);
+
+        m_deepItems.reserve(ready.size());
+        m_matches.reserve(ready.size());
+        for (size_t i = 0; i < ready.size(); ++i) {
+            ViewItemEntry entry;
+            entry.displayName = std::move(ready[i].name);
+            entry.parsingName = std::move(ready[i].parentDir);
+            entry.fullPath = std::move(ready[i].fullPath);
+            entry.isFolder = ready[i].isFolder;
+
+            const PinyinText py = BuildPinyinText(entry.displayName);
+            const FuzzyMatchResult mr = MatchWithHighlights(dqLower, ToLowerStr(entry.displayName), py, entry.isFolder);
+            m_matches.push_back(MatchEntry{i, std::max(1, mr.score), mr.highlightRanges});
+            m_deepItems.push_back(std::move(entry));
+        }
+
+        UpdateWindowGeometry();
+        InvalidateRect(m_hwnd, nullptr, FALSE);
+        return 0;
     }
 
     case WM_COMMAND:
@@ -885,8 +1100,9 @@ LRESULT QuickSearchOverlay::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam
         return 0;
 
     default:
-        return DefWindowProcW(m_hwnd, msg, wParam, lParam);
+        break;
     }
+    return DefWindowProcW(m_hwnd, msg, wParam, lParam);
 }
 
 }  // namespace etab

@@ -5,8 +5,16 @@
 #include <shobjidl.h>
 
 #include <atomic>
+#include <cstdint>
 
 namespace etab {
+
+struct PaneVisibilityConfig {
+    bool statusBar = true;
+    bool navPane = true;
+    bool previewPane = false;
+    bool detailsPane = false;
+};
 
 class IExplorerSiteHost {
 public:
@@ -16,6 +24,9 @@ public:
     virtual void OnNavigationComplete(PCIDLIST_ABSOLUTE pidl) = 0;
     virtual void OnNavigationFailed(PCIDLIST_ABSOLUTE pidl) = 0;
     virtual bool IsStatusBarVisible() const = 0;
+    virtual bool IsNavPaneVisible() const { return true; }
+    virtual bool IsPreviewPaneVisible() const { return false; }
+    virtual bool IsDetailsPaneVisible() const { return false; }
 };
 
 class ExplorerSite final : public IServiceProvider,

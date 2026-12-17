@@ -28,16 +28,20 @@ bool AcceleratorRouter::ProcessMessage(IAcceleratorHost& host, MSG& msg) {
         return false;
     }
     const HWND quickSearchHwnd = host.GetQuickSearchHwnd();
+    const HWND paletteHwnd = host.GetCommandPaletteHwnd();
     const bool inMain = (msg.hwnd == mainHwnd || IsChild(mainHwnd, msg.hwnd));
     const bool inQuickSearch = quickSearchHwnd &&
                                (msg.hwnd == quickSearchHwnd || IsChild(quickSearchHwnd, msg.hwnd));
-    if (!inMain && !inQuickSearch) {
+    const bool inPalette = paletteHwnd &&
+                           (msg.hwnd == paletteHwnd || IsChild(paletteHwnd, msg.hwnd));
+    if (!inMain && !inQuickSearch && !inPalette) {
         return false;
     }
 
     const HWND focusHwnd = GetFocus();
     const HWND addressEdit = host.GetAddressEditHwnd();
     const HWND quickSearchEdit = host.GetQuickSearchEditHwnd();
+    const HWND paletteEdit = host.GetCommandPaletteEditHwnd();
 
     // 1. Address bar Edit control gets standard editing keys, plus Enter/Esc hooks.
     if (focusHwnd && focusHwnd == addressEdit) {
@@ -50,6 +54,14 @@ bool AcceleratorRouter::ProcessMessage(IAcceleratorHost& host, MSG& msg) {
     // 1b. QuickSearch overlay Edit control handles navigation/Enter/Esc/Ctrl+Shift+C.
     if (focusHwnd && quickSearchEdit && focusHwnd == quickSearchEdit) {
         if (host.HandleQuickSearchKey(msg)) {
+            return true;
+        }
+        return false;
+    }
+
+    // 1c. Command Palette Edit control handles navigation/Enter/Esc.
+    if (focusHwnd && paletteEdit && focusHwnd == paletteEdit) {
+        if (host.HandleCommandPaletteKey(msg)) {
             return true;
         }
         return false;

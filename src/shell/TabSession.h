@@ -1,6 +1,7 @@
 #pragma once
 
 #include "shell/ExplorerSite.h"
+#include "shell/IconCache.h"
 #include "shell/PidlUtils.h"
 
 #include <windows.h>
@@ -10,6 +11,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -37,7 +39,11 @@ public:
     TabSession(uint64_t id,
                PCIDLIST_ABSOLUTE initialPidl,
                bool showStatusBar,
-               StateChangedCallback onStateChanged);
+               StateChangedCallback onStateChanged,
+               PaneVisibilityConfig paneVis = {},
+               IconCache* iconCache = nullptr,
+               HWND iconNotifyHwnd = nullptr,
+               UINT iconNotifyMsg = 0);
     ~TabSession() override;
 
     TabSession(const TabSession&) = delete;
@@ -46,6 +52,7 @@ public:
     bool EnsureInitialized(HWND parentHwnd, const RECT& bounds);
     void Hibernate();
     void Destroy();
+    void ApplyPaneVisibility(const PaneVisibilityConfig& vis, HWND parentHwnd, const RECT& bounds);
 
     void SetBounds(const RECT& bounds);
     void SetVisible(bool visible);
@@ -75,6 +82,22 @@ public:
     void Touch() noexcept { m_lastAccessTick = GetTickCount64(); }
     ULONGLONG LastAccessTick() const noexcept { return m_lastAccessTick; }
 
+    void SetCustomTitle(std::wstring title) { m_customTitle = std::move(title); }
+    const std::wstring& CustomTitle() const noexcept { return m_customTitle; }
+    const std::wstring& DisplayTitle() const noexcept {
+        return !m_customTitle.empty() ? m_customTitle : m_title;
+    }
+    void SetTabColor(COLORREF color) noexcept {
+        m_hasColor = true;
+        m_color = color;
+    }
+    void ClearTabColor() noexcept {
+        m_hasColor = false;
+        m_color = 0;
+    }
+    bool HasTabColor() const noexcept { return m_hasColor; }
+    COLORREF TabColor() const noexcept { return m_color; }
+
     uint64_t Id() const noexcept { return m_id; }
     bool IsInitialized() const noexcept { return m_initialized; }
     bool IsVisible() const noexcept { return m_visible; }
@@ -86,12 +109,16 @@ public:
     std::wstring CurrentFileSystemPath() const;
     std::wstring SelectedItemName() const;
     std::vector<std::wstring> SelectedItemPaths() const;
-    std::vector<ViewItemEntry> EnumerateCurrentViewItems(size_t maxItems = 10000) const;
+    size_t GetCurrentViewItemCount() const;
+    std::vector<ViewItemEntry> EnumerateCurrentViewItems(size_t maxItems = 10000,
+                                                         size_t startIndex = 0,
+                                                         size_t* outTotalCount = nullptr) const;
+    UniquePidl ResolveFolderPidlByDisplayName(std::wstring_view displayName) const;
     bool SelectItemByAbsolutePidl(PCIDLIST_ABSOLUTE absPidl, bool focusView = false);
     bool IsFileViewFocused() const;
     const std::wstring& Title() const noexcept { return m_title; }
     const std::wstring& AddressPath() const noexcept { return m_addressPath; }
-    HICON Icon() const noexcept { return m_icon.get(); }
+    HICON Icon() const;
     const ExplorerSite* Site() const noexcept { return m_site.get(); }
 
     // IExplorerSiteHost
@@ -99,7 +126,10 @@ public:
     void OnViewCreated(IShellView* view) override;
     void OnNavigationComplete(PCIDLIST_ABSOLUTE pidl) override;
     void OnNavigationFailed(PCIDLIST_ABSOLUTE pidl) override;
-    bool IsStatusBarVisible() const override { return m_showStatusBar; }
+    bool IsStatusBarVisible() const override { return m_paneVis.statusBar; }
+    bool IsNavPaneVisible() const override { return m_paneVis.navPane; }
+    bool IsPreviewPaneVisible() const override { return m_paneVis.previewPane; }
+    bool IsDetailsPaneVisible() const override { return m_paneVis.detailsPane; }
 
 private:
     static constexpr UINT_PTR kPendingSelectTimerId = 1;
@@ -121,10 +151,17 @@ private:
     uint64_t m_id = 0;
     UniquePidl m_currentPidl;
     std::wstring m_title;
+    std::wstring m_customTitle;
     std::wstring m_addressPath;
     wil::unique_hicon m_icon;
-    bool m_showStatusBar = true;
+    IconCache* m_iconCache = nullptr;
+    HWND m_iconNotifyHwnd = nullptr;
+    UINT m_iconNotifyMsg = 0;
+
+    PaneVisibilityConfig m_paneVis;
     bool m_pinned = false;
+    bool m_hasColor = false;
+    COLORREF m_color = 0;
     ULONGLONG m_lastAccessTick = 0;
     StateChangedCallback m_onStateChanged;
 

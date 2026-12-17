@@ -26,13 +26,18 @@ FetchContent_MakeAvailable(wil nlohmann_json)
 
 add_library(etab_core STATIC
   src/app/AppConfig.cpp
+  src/app/I18n.cpp
   src/app/SessionStore.cpp
   src/app/BookmarkModel.cpp
   src/app/SingleInstance.cpp
   src/shell/PidlUtils.cpp
   src/shell/IconCache.cpp
+  src/shell/FileOps.cpp
   src/shell/ExplorerSite.cpp
   src/shell/TabSession.cpp
+  src/search/PinyinIndex.cpp
+  src/search/EverythingClient.cpp
+  src/ui/Theme.cpp
   src/ui/TabStrip.cpp
   src/ui/NavBar.cpp
   src/ui/InputDialog.cpp
@@ -40,11 +45,13 @@ add_library(etab_core STATIC
   src/ui/BookmarkPopupMenu.cpp
   src/ui/BookmarkBar.cpp
   src/ui/QuickSearchOverlay.cpp
+  src/ui/CommandPaletteOverlay.cpp
   src/ui/MainWindow.cpp
   src/input/AcceleratorRouter.cpp
   src/input/MouseHookManager.cpp
   src/ipc/IpcServer.cpp
   src/integration/ExplorerIntegration.cpp
+  src/integration/TrayIconManager.cpp
   src/integration/WinEHook.cpp
 )
 
@@ -120,3 +127,10 @@ add_executable(etab_m4_test
   resources/app.manifest
 )
 target_link_libraries(etab_m4_test PRIVATE etab_core psapi)
+
+add_executable(etab_m5_test
+  tests/m5_features_test.cpp
+  resources/app.manifest
+  resources/etab.rc
+)
+target_link_libraries(etab_m5_test PRIVATE etab_core)

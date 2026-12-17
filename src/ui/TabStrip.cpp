@@ -1,9 +1,16 @@
 #include "ui/TabStrip.h"
 
+#include "shell/FileOps.h"
+#include "ui/Theme.h"
+
+#include <commctrl.h>
+#include <shellapi.h>
 #include <windowsx.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
+#include <filesystem>
 
 namespace etab {
 namespace {
@@ -11,18 +18,215 @@ namespace {
 constexpr wchar_t kTabStripClassName[] = L"EtabTabStrip";
 constexpr int kBaseHeightDip = 30;
 constexpr int kPinnedTabWidthDip = 34;
-constexpr int kTabMinWidthDip = 72;
+constexpr int kTabMinWidthDip = 88;
 constexpr int kTabMaxWidthDip = 220;
 constexpr int kNewBtnWidthDip = 28;
+constexpr int kListBtnWidthDip = 24;
 constexpr int kCaptionBtnWidthDip = 46;
+constexpr UINT_PTR kDragSwitchTimerId = 401;
+constexpr UINT kDragSwitchDelayMs = 450;
+
+std::vector<std::wstring> ExtractDropFiles(IDataObject* pDataObj) {
+    std::vector<std::wstring> files;
+    if (!pDataObj) return files;
+    FORMATETC fmt{CF_HDROP, nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL};
+    STGMEDIUM stg{};
+    if (SUCCEEDED(pDataObj->GetData(&fmt, &stg))) {
+        if (stg.tymed == TYMED_HGLOBAL && stg.hGlobal) {
+            HDROP hDrop = static_cast<HDROP>(GlobalLock(stg.hGlobal));
+            if (hDrop) {
+                const UINT count = DragQueryFileW(hDrop, 0xFFFFFFFF, nullptr, 0);
+                files.reserve(count);
+                for (UINT i = 0; i < count; ++i) {
+                    const UINT len = DragQueryFileW(hDrop, i, nullptr, 0);
+                    if (len == 0) continue;
+                    std::wstring p(len + 1, L'\0');
+                    if (DragQueryFileW(hDrop, i, p.data(), len + 1) > 0) {
+                        p.resize(len);
+                        files.push_back(std::move(p));
+                    }
+                }
+                GlobalUnlock(stg.hGlobal);
+            }
+        }
+        ReleaseStgMedium(&stg);
+    }
+    return files;
+}
 
 }  // namespace
 
+class TabStrip::DropTarget final : public IDropTarget {
+public:
+    explicit DropTarget(TabStrip* owner) noexcept : m_owner(owner) {}
+
+    void Detach() noexcept { m_owner = nullptr; }
+
+    IFACEMETHODIMP QueryInterface(REFIID riid, void** ppv) noexcept override {
+        if (!ppv) return E_POINTER;
+        *ppv = nullptr;
+        if (riid == IID_IUnknown || riid == IID_IDropTarget) {
+            *ppv = static_cast<IDropTarget*>(this);
+            AddRef();
+            return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+
+    IFACEMETHODIMP_(ULONG) AddRef() noexcept override {
+        return m_refCount.fetch_add(1, std::memory_order_relaxed) + 1;
+    }
+
+    IFACEMETHODIMP_(ULONG) Release() noexcept override {
+        const ULONG c = m_refCount.fetch_sub(1, std::memory_order_acq_rel) - 1;
+        if (c == 0) {
+            delete this;
+        }
+        return c;
+    }
+
+    IFACEMETHODIMP DragEnter(IDataObject* pDataObj, DWORD grfKeyState, POINTL pt, DWORD* pdwEffect) noexcept override {
+        if (!pdwEffect) return E_POINTER;
+        m_firstFile.clear();
+        m_hasFiles = false;
+        if (pDataObj) {
+            FORMATETC fmt{CF_HDROP, nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL};
+            if (pDataObj->QueryGetData(&fmt) == S_OK) {
+                auto files = ExtractDropFiles(pDataObj);
+                if (!files.empty()) {
+                    m_hasFiles = true;
+                    m_firstFile = files.front();
+                }
+            }
+        }
+        return DragOver(grfKeyState, pt, pdwEffect);
+    }
+
+    IFACEMETHODIMP DragOver(DWORD grfKeyState, POINTL pt, DWORD* pdwEffect) noexcept override {
+        if (!pdwEffect) return E_POINTER;
+        *pdwEffect = DROPEFFECT_NONE;
+        if (!m_owner || !m_hasFiles || !m_owner->m_hwnd) {
+            return S_OK;
+        }
+
+        POINT clientPt{pt.x, pt.y};
+        ScreenToClient(m_owner->m_hwnd, &clientPt);
+        const HitResult hit = m_owner->HitTest(clientPt);
+        if (hit.zone != HitZone::Tab && hit.zone != HitZone::CloseButton) {
+            m_owner->ClearFileDropTarget();
+            return S_OK;
+        }
+
+        const int tabIdx = static_cast<int>(hit.index);
+        m_owner->UpdateFileDropTarget(POINT{pt.x, pt.y}, tabIdx);
+
+        std::wstring destPath;
+        if (m_owner->m_callbacks.getTabFileSystemPath) {
+            destPath = m_owner->m_callbacks.getTabFileSystemPath(hit.index);
+        }
+        if (destPath.empty()) {
+            // Even if tab isn't a filesystem folder (e.g. This PC), allow hover auto-switch!
+            *pdwEffect = DROPEFFECT_NONE;
+            return S_OK;
+        }
+
+        if (grfKeyState & MK_CONTROL) {
+            *pdwEffect = DROPEFFECT_COPY;
+        } else if (grfKeyState & MK_SHIFT) {
+            *pdwEffect = DROPEFFECT_MOVE;
+        } else {
+            *pdwEffect = AreOnSameVolume(m_firstFile, destPath) ? DROPEFFECT_MOVE : DROPEFFECT_COPY;
+        }
+        return S_OK;
+    }
+
+    IFACEMETHODIMP DragLeave() noexcept override {
+        if (m_owner) {
+            m_owner->ClearFileDropTarget();
+        }
+        m_hasFiles = false;
+        m_firstFile.clear();
+        return S_OK;
+    }
+
+    IFACEMETHODIMP Drop(IDataObject* pDataObj, DWORD grfKeyState, POINTL pt, DWORD* pdwEffect) noexcept override {
+        if (!pdwEffect) return E_POINTER;
+        *pdwEffect = DROPEFFECT_NONE;
+        if (!m_owner || !pDataObj || !m_owner->m_hwnd) {
+            return S_OK;
+        }
+
+        POINT clientPt{pt.x, pt.y};
+        ScreenToClient(m_owner->m_hwnd, &clientPt);
+        const HitResult hit = m_owner->HitTest(clientPt);
+        m_owner->ClearFileDropTarget();
+
+        if (hit.zone != HitZone::Tab && hit.zone != HitZone::CloseButton) {
+            return S_OK;
+        }
+
+        auto files = ExtractDropFiles(pDataObj);
+        if (files.empty()) {
+            return S_OK;
+        }
+
+        std::wstring destPath;
+        if (m_owner->m_callbacks.getTabFileSystemPath) {
+            destPath = m_owner->m_callbacks.getTabFileSystemPath(hit.index);
+        }
+        if (destPath.empty()) {
+            return S_OK;
+        }
+
+        bool isMove = false;
+        if (grfKeyState & MK_CONTROL) {
+            isMove = false;
+        } else if (grfKeyState & MK_SHIFT) {
+            isMove = true;
+        } else {
+            isMove = AreOnSameVolume(files.front(), destPath);
+        }
+
+        *pdwEffect = isMove ? DROPEFFECT_MOVE : DROPEFFECT_COPY;
+        if (m_owner->m_callbacks.onDropFilesOnTab) {
+            m_owner->m_callbacks.onDropFilesOnTab(hit.index, files, isMove);
+        }
+        m_hasFiles = false;
+        m_firstFile.clear();
+        return S_OK;
+    }
+
+private:
+    ~DropTarget() = default;
+
+    std::atomic<ULONG> m_refCount{1};
+    TabStrip* m_owner = nullptr;
+    bool m_hasFiles = false;
+    std::wstring m_firstFile;
+};
+
 TabStrip::~TabStrip() {
+    Destroy();
+}
+
+void TabStrip::Destroy() {
+    if (m_dropTarget) {
+        m_dropTarget->Detach();
+    }
     if (m_hwnd && IsWindow(m_hwnd)) {
+        KillTimer(m_hwnd, kDragSwitchTimerId);
+        RevokeDragDrop(m_hwnd);
+        if (m_tooltipHwnd && IsWindow(m_tooltipHwnd)) {
+            DestroyWindow(m_tooltipHwnd);
+        }
         DestroyWindow(m_hwnd);
     }
+    m_tooltipHwnd = nullptr;
     m_hwnd = nullptr;
+    if (m_dropTarget) {
+        m_dropTarget->Release();
+        m_dropTarget = nullptr;
+    }
 }
 
 int TabStrip::Scale(int dip) const noexcept {
@@ -94,7 +298,38 @@ bool TabStrip::Create(HWND parentHwnd, UINT dpi, TabStripCallbacks callbacks) {
         nullptr,
         hInst,
         this);
-    return hwnd != nullptr;
+    if (!hwnd) {
+        return false;
+    }
+
+    m_tooltipHwnd = CreateWindowExW(
+        WS_EX_TOPMOST,
+        TOOLTIPS_CLASSW,
+        nullptr,
+        WS_POPUP | TTS_NOPREFIX | TTS_ALWAYSTIP,
+        CW_USEDEFAULT,
+        CW_USEDEFAULT,
+        CW_USEDEFAULT,
+        CW_USEDEFAULT,
+        m_hwnd,
+        nullptr,
+        hInst,
+        nullptr);
+    if (m_tooltipHwnd) {
+        TOOLINFOW ti{};
+        ti.cbSize = sizeof(ti);
+        ti.uFlags = TTF_SUBCLASS | TTF_IDISHWND;
+        ti.hwnd = m_hwnd;
+        ti.uId = reinterpret_cast<UINT_PTR>(m_hwnd);
+        ti.lpszText = const_cast<LPWSTR>(L"");
+        SendMessageW(m_tooltipHwnd, TTM_ADDTOOLW, 0, reinterpret_cast<LPARAM>(&ti));
+        SendMessageW(m_tooltipHwnd, TTM_SETMAXTIPWIDTH, 0, 520);
+    }
+
+    m_dropTarget = new DropTarget(this);
+    RegisterDragDrop(m_hwnd, m_dropTarget);
+
+    return true;
 }
 
 void TabStrip::SetBounds(int x, int y, int width, int height) {
@@ -115,9 +350,19 @@ void TabStrip::SetDpi(UINT dpi) {
     }
 }
 
+void TabStrip::SetDarkMode(bool dark) {
+    if (m_darkMode != dark) {
+        m_darkMode = dark;
+        if (m_hwnd && IsWindow(m_hwnd)) {
+            InvalidateRect(m_hwnd, nullptr, FALSE);
+        }
+    }
+}
+
 void TabStrip::SetItems(std::vector<TabStripItem> items) {
     m_items = std::move(items);
     RecomputeLayouts();
+    EnsureActiveTabVisible();
     if (m_hwnd) {
         InvalidateRect(m_hwnd, nullptr, FALSE);
     }
@@ -148,6 +393,19 @@ bool TabStrip::IsCaptionDragPoint(POINT clientPt) const noexcept {
     return HitTest(clientPt).zone == HitZone::None;
 }
 
+bool TabStrip::IsMaxButtonPoint(POINT clientPt) const noexcept {
+    return PtInRect(&m_maxRect, clientPt) != FALSE;
+}
+
+void TabStrip::SetExternalMaxHover(bool hover) {
+    if (m_externalMaxHover != hover) {
+        m_externalMaxHover = hover;
+        if (m_hwnd && IsWindow(m_hwnd)) {
+            InvalidateRect(m_hwnd, &m_maxRect, FALSE);
+        }
+    }
+}
+
 void TabStrip::RebuildFont() {
     LOGFONTW lf{};
     lf.lfHeight = -MulDiv(9, static_cast<int>(m_dpi), 72);
@@ -156,14 +414,25 @@ void TabStrip::RebuildFont() {
     lf.lfQuality = CLEARTYPE_QUALITY;
     wcscpy_s(lf.lfFaceName, L"Segoe UI");
     m_font.reset(CreateFontIndirectW(&lf));
+
+    LOGFONTW iconLf{};
+    iconLf.lfHeight = -MulDiv(8, static_cast<int>(m_dpi), 72);
+    iconLf.lfWeight = FW_NORMAL;
+    iconLf.lfCharSet = DEFAULT_CHARSET;
+    iconLf.lfQuality = CLEARTYPE_QUALITY;
+    wcscpy_s(iconLf.lfFaceName, L"Segoe MDL2 Assets");
+    m_iconFont.reset(CreateFontIndirectW(&iconLf));
 }
 
 void TabStrip::RecomputeLayouts() {
     m_layouts.clear();
     m_newTabRect = {};
+    m_tabListBtnRect = {};
     m_minRect = {};
     m_maxRect = {};
     m_closeWinRect = {};
+    m_hasOverflow = false;
+    m_maxScrollOffsetPx = 0;
     if (!m_hwnd) {
         return;
     }
@@ -176,6 +445,7 @@ void TabStrip::RecomputeLayouts() {
     const int leftPad = Scale(6);
     const int gap = Scale(2);
     const int newBtnW = Scale(kNewBtnWidthDip);
+    const int listBtnW = Scale(kListBtnWidthDip);
     const int closeSize = Scale(16);
     const int capW = Scale(kCaptionBtnWidthDip);
     const int capTotalW = capW * 3;
@@ -196,40 +466,92 @@ void TabStrip::RecomputeLayouts() {
         }
     }
 
-    const int tabsRightLimit = std::max(leftPad, clientW - capTotalW - newBtnW - dragReserve);
+    const int minTabW = Scale(kTabMinWidthDip);
+    const int maxTabW = Scale(kTabMaxWidthDip);
     const int pinnedTotalW = pinnedCount * (pinnedW + gap);
-    const int availNormalW = std::max(0, tabsRightLimit - leftPad - pinnedTotalW);
+    const int rightReserveNoOverflow = capTotalW + newBtnW + dragReserve;
+    const int availNormalNoOverflow = std::max(0, clientW - leftPad - pinnedTotalW - rightReserveNoOverflow);
 
-    int normalTabW = Scale(kTabMaxWidthDip);
+    int normalTabW = maxTabW;
     if (normalCount > 0) {
         const int totalGap = std::max(0, normalCount - 1) * gap;
-        const int perTab = (availNormalW - totalGap) / normalCount;
-        normalTabW = std::clamp(perTab, Scale(kTabMinWidthDip), Scale(kTabMaxWidthDip));
-    }
-
-    int curX = leftPad;
-    m_layouts.reserve(m_items.size());
-    for (size_t i = 0; i < m_items.size(); ++i) {
-        const bool isPinned = m_items[i].pinned;
-        const int w = isPinned ? pinnedW : normalTabW;
-        if (curX + w > clientW - capTotalW - newBtnW - Scale(6) && i > 0) {
-            break;
+        const int naturalPerTab = (availNormalNoOverflow - totalGap) / normalCount;
+        if (naturalPerTab < minTabW) {
+            m_hasOverflow = true;
+            normalTabW = minTabW;
+        } else {
+            normalTabW = std::clamp(naturalPerTab, minTabW, maxTabW);
         }
-        TabLayout layout{};
-        layout.tabRect = RECT{curX, topPad, curX + w, clientH};
-        if (!isPinned) {
-            const int closeRight = layout.tabRect.right - Scale(6);
-            const int closeTop = topPad + ((clientH - topPad) - closeSize) / 2;
-            layout.closeRect = RECT{closeRight - closeSize, closeTop, closeRight, closeTop + closeSize};
-        }
-        m_layouts.push_back(layout);
-        curX += w + gap;
     }
 
     const int newBtnH = Scale(22);
     const int btnTop = topPad + ((clientH - topPad) - newBtnH) / 2;
-    const int btnX = std::min(curX + Scale(4), std::max(leftPad, clientW - capTotalW - newBtnW - Scale(6)));
-    m_newTabRect = RECT{btnX, btnTop, btnX + newBtnW, btnTop + newBtnH};
+
+    if (m_hasOverflow) {
+        const int listBtnX = std::max(leftPad, clientW - capTotalW - listBtnW - Scale(6));
+        const int newBtnX = std::max(leftPad, listBtnX - newBtnW - Scale(2));
+        m_tabListBtnRect = RECT{listBtnX, btnTop, listBtnX + listBtnW, btnTop + newBtnH};
+        m_newTabRect = RECT{newBtnX, btnTop, newBtnX + newBtnW, btnTop + newBtnH};
+        m_scrollViewportRight = std::max(leftPad, newBtnX - Scale(4));
+    } else {
+        m_scrollViewportRight = std::max(leftPad, clientW - capTotalW - newBtnW - Scale(6));
+        m_scrollOffsetPx = 0;
+    }
+
+    m_pinnedEndX = leftPad + pinnedTotalW;
+    const int normalTotalW = normalCount > 0 ? (normalCount * normalTabW + (normalCount - 1) * gap) : 0;
+    const int normalViewportW = std::max(0, m_scrollViewportRight - m_pinnedEndX);
+    m_maxScrollOffsetPx = std::max(0, normalTotalW - normalViewportW);
+    m_scrollOffsetPx = std::clamp(m_scrollOffsetPx, 0, m_maxScrollOffsetPx);
+
+    m_layouts.reserve(m_items.size());
+    int pinnedX = leftPad;
+    int normalX = m_pinnedEndX - m_scrollOffsetPx;
+    int maxVisibleRight = m_pinnedEndX;
+
+    for (size_t i = 0; i < m_items.size(); ++i) {
+        const bool isPinned = m_items[i].pinned;
+        const int w = isPinned ? pinnedW : normalTabW;
+        TabLayout layout{};
+        if (isPinned) {
+            layout.tabRect = RECT{pinnedX, topPad, pinnedX + w, clientH};
+            pinnedX += w + gap;
+            maxVisibleRight = std::max<int>(maxVisibleRight, layout.tabRect.right);
+        } else {
+            layout.tabRect = RECT{normalX, topPad, normalX + w, clientH};
+            const int closeRight = layout.tabRect.right - Scale(6);
+            const int closeTop = topPad + ((clientH - topPad) - closeSize) / 2;
+            layout.closeRect = RECT{closeRight - closeSize, closeTop, closeRight, closeTop + closeSize};
+            normalX += w + gap;
+            maxVisibleRight = std::max<int>(maxVisibleRight, layout.tabRect.right);
+        }
+        m_layouts.push_back(layout);
+    }
+
+    if (!m_hasOverflow) {
+        const int btnX = std::min(maxVisibleRight + Scale(4), m_scrollViewportRight);
+        m_newTabRect = RECT{btnX, btnTop, btnX + newBtnW, btnTop + newBtnH};
+    }
+}
+
+void TabStrip::EnsureActiveTabVisible() {
+    if (!m_hasOverflow || m_layouts.size() != m_items.size()) {
+        return;
+    }
+    for (size_t i = 0; i < m_items.size(); ++i) {
+        if (!m_items[i].active || m_items[i].pinned) {
+            continue;
+        }
+        const RECT& r = m_layouts[i].tabRect;
+        if (r.left < m_pinnedEndX) {
+            m_scrollOffsetPx = std::max<int>(0, m_scrollOffsetPx - (m_pinnedEndX - r.left));
+            RecomputeLayouts();
+        } else if (r.right > m_scrollViewportRight) {
+            m_scrollOffsetPx = std::min<int>(m_maxScrollOffsetPx, m_scrollOffsetPx + (r.right - m_scrollViewportRight));
+            RecomputeLayouts();
+        }
+        break;
+    }
 }
 
 TabStrip::HitResult TabStrip::HitTest(POINT pt) const noexcept {
@@ -242,18 +564,55 @@ TabStrip::HitResult TabStrip::HitTest(POINT pt) const noexcept {
     if (PtInRect(&m_minRect, pt)) {
         return {HitZone::MinButton, 0};
     }
-    for (size_t i = 0; i < m_layouts.size(); ++i) {
-        if (!IsRectEmpty(&m_layouts[i].closeRect) && PtInRect(&m_layouts[i].closeRect, pt)) {
-            return {HitZone::CloseButton, i};
-        }
-        if (PtInRect(&m_layouts[i].tabRect, pt)) {
-            return {HitZone::Tab, i};
-        }
+    if (m_hasOverflow && PtInRect(&m_tabListBtnRect, pt)) {
+        return {HitZone::TabListButton, 0};
     }
     if (PtInRect(&m_newTabRect, pt)) {
         return {HitZone::NewTabButton, 0};
     }
+    for (size_t i = 0; i < m_layouts.size() && i < m_items.size(); ++i) {
+        RECT clipped = m_layouts[i].tabRect;
+        if (!m_items[i].pinned && m_hasOverflow) {
+            clipped.left = std::max<int>(clipped.left, m_pinnedEndX);
+            clipped.right = std::min<int>(clipped.right, m_scrollViewportRight);
+            if (clipped.right <= clipped.left) {
+                continue;
+            }
+        }
+        if (PtInRect(&clipped, pt)) {
+            if (!IsRectEmpty(&m_layouts[i].closeRect) && PtInRect(&m_layouts[i].closeRect, pt)) {
+                return {HitZone::CloseButton, i};
+            }
+            return {HitZone::Tab, i};
+        }
+    }
     return {HitZone::None, 0};
+}
+
+void TabStrip::UpdateTooltip(const HitResult& hit) {
+    if (!m_tooltipHwnd || !m_hwnd) {
+        return;
+    }
+    std::wstring tip;
+    if ((hit.zone == HitZone::Tab || hit.zone == HitZone::CloseButton) && hit.index < m_items.size()) {
+        const auto& item = m_items[hit.index];
+        if (!item.tooltipPath.empty() && _wcsicmp(item.tooltipPath.c_str(), item.title.c_str()) != 0) {
+            tip = item.title + L"\r\n" + item.tooltipPath;
+        } else {
+            tip = !item.title.empty() ? item.title : item.tooltipPath;
+        }
+    }
+    if (tip == m_lastTooltipText) {
+        return;
+    }
+    m_lastTooltipText = std::move(tip);
+
+    TOOLINFOW ti{};
+    ti.cbSize = sizeof(ti);
+    ti.hwnd = m_hwnd;
+    ti.uId = reinterpret_cast<UINT_PTR>(m_hwnd);
+    ti.lpszText = const_cast<LPWSTR>(m_lastTooltipText.c_str());
+    SendMessageW(m_tooltipHwnd, TTM_UPDATETIPTEXTW, 0, reinterpret_cast<LPARAM>(&ti));
 }
 
 void TabStrip::DrawCaptionGlyph(HDC hdc, HitZone zone, const RECT& rc, COLORREF color) const {
@@ -297,18 +656,20 @@ void TabStrip::Paint(HDC hdc) {
         return;
     }
 
+    const ThemePalette& pal = GetThemePalette(m_darkMode);
+
     HDC memDc = CreateCompatibleDC(hdc);
     HBITMAP memBmp = CreateCompatibleBitmap(hdc, w, h);
     HGDIOBJ oldBmp = SelectObject(memDc, memBmp);
     HGDIOBJ oldFont = m_font ? SelectObject(memDc, m_font.get()) : nullptr;
 
-    const COLORREF stripBg = m_windowActive ? RGB(222, 225, 230) : RGB(236, 238, 242);
+    const COLORREF stripBg = m_windowActive ? pal.stripBgActive : pal.stripBgInactive;
     HBRUSH bgBrush = CreateSolidBrush(stripBg);
     FillRect(memDc, &rc, bgBrush);
     DeleteObject(bgBrush);
 
     // Bottom hairline divider
-    HPEN divPen = CreatePen(PS_SOLID, 1, RGB(200, 204, 210));
+    HPEN divPen = CreatePen(PS_SOLID, 1, pal.stripBorder);
     HGDIOBJ oldPen = SelectObject(memDc, divPen);
     MoveToEx(memDc, 0, h - 1, nullptr);
     LineTo(memDc, w, h - 1);
@@ -318,26 +679,44 @@ void TabStrip::Paint(HDC hdc) {
     SetBkMode(memDc, TRANSPARENT);
     const int iconSize = Scale(16);
 
-    for (size_t i = 0; i < m_layouts.size() && i < m_items.size(); ++i) {
+    auto drawTab = [&](size_t i) {
         const auto& item = m_items[i];
         const auto& layout = m_layouts[i];
         const bool isTabHovered =
             (m_hover.zone == HitZone::Tab || m_hover.zone == HitZone::CloseButton) &&
             m_hover.index == i;
+        const bool isFileDrop = (m_fileDropTabIndex == static_cast<int>(i));
 
         COLORREF fillColor = stripBg;
-        if (item.active) {
-            fillColor = RGB(255, 255, 255);
+        if (isFileDrop) {
+            fillColor = pal.accentFill;
+        } else if (item.active) {
+            fillColor = pal.tabActiveBg;
         } else if (isTabHovered) {
-            fillColor = RGB(238, 240, 244);
+            fillColor = pal.tabHoverBg;
         }
 
         HBRUSH tabBrush = CreateSolidBrush(fillColor);
         FillRect(memDc, &layout.tabRect, tabBrush);
         DeleteObject(tabBrush);
 
-        if (item.active) {
-            HPEN borderPen = CreatePen(PS_SOLID, 1, RGB(200, 204, 210));
+        if (item.hasColor) {
+            RECT colorBar{layout.tabRect.left + 1, layout.tabRect.top, layout.tabRect.right - 1, layout.tabRect.top + Scale(3)};
+            HBRUSH cb = CreateSolidBrush(item.color);
+            FillRect(memDc, &colorBar, cb);
+            DeleteObject(cb);
+        }
+
+        if (isFileDrop) {
+            HPEN dropPen = CreatePen(PS_SOLID, std::max(1, Scale(2)), pal.dropTargetHighlight);
+            HGDIOBJ prevPen = SelectObject(memDc, dropPen);
+            HGDIOBJ prevBr = SelectObject(memDc, GetStockObject(NULL_BRUSH));
+            Rectangle(memDc, layout.tabRect.left, layout.tabRect.top, layout.tabRect.right, layout.tabRect.bottom);
+            SelectObject(memDc, prevBr);
+            SelectObject(memDc, prevPen);
+            DeleteObject(dropPen);
+        } else if (item.active) {
+            HPEN borderPen = CreatePen(PS_SOLID, 1, pal.stripBorder);
             HGDIOBJ prevPen = SelectObject(memDc, borderPen);
             MoveToEx(memDc, layout.tabRect.left, layout.tabRect.bottom - 1, nullptr);
             LineTo(memDc, layout.tabRect.left, layout.tabRect.top);
@@ -346,7 +725,7 @@ void TabStrip::Paint(HDC hdc) {
             SelectObject(memDc, prevPen);
             DeleteObject(borderPen);
         } else {
-            HPEN sepPen = CreatePen(PS_SOLID, 1, RGB(194, 198, 204));
+            HPEN sepPen = CreatePen(PS_SOLID, 1, pal.tabSep);
             HGDIOBJ prevPen = SelectObject(memDc, sepPen);
             MoveToEx(memDc, layout.tabRect.right, layout.tabRect.top + Scale(4), nullptr);
             LineTo(memDc, layout.tabRect.right, layout.tabRect.bottom - Scale(5));
@@ -373,7 +752,7 @@ void TabStrip::Paint(HDC hdc) {
                 layout.tabRect.top,
                 layout.closeRect.left - Scale(4),
                 layout.tabRect.bottom};
-            SetTextColor(memDc, item.active ? RGB(32, 33, 36) : RGB(75, 78, 84));
+            SetTextColor(memDc, item.active ? pal.tabTextActive : pal.tabTextInactive);
             DrawTextW(
                 memDc,
                 item.title.c_str(),
@@ -383,32 +762,77 @@ void TabStrip::Paint(HDC hdc) {
 
             const bool isCloseHover = m_hover.zone == HitZone::CloseButton && m_hover.index == i;
             if (isCloseHover) {
-                HBRUSH closeBg = CreateSolidBrush(RGB(210, 214, 220));
+                HBRUSH closeBg = CreateSolidBrush(pal.closeHoverBg);
                 FillRect(memDc, &layout.closeRect, closeBg);
                 DeleteObject(closeBg);
             }
             RECT closeRc = layout.closeRect;
-            SetTextColor(memDc, isCloseHover ? RGB(20, 20, 20) : RGB(105, 110, 118));
+            SetTextColor(memDc, isCloseHover ? pal.closeIconHover : pal.closeIcon);
             DrawTextW(memDc, L"\u00D7", 1, &closeRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        }
+    };
+
+    // Draw pinned tabs first
+    for (size_t i = 0; i < m_layouts.size() && i < m_items.size(); ++i) {
+        if (m_items[i].pinned) {
+            drawTab(i);
+        }
+    }
+
+    // Draw scrollable normal tabs inside viewport clip
+    if (m_hasOverflow) {
+        const int savedDc = SaveDC(memDc);
+        IntersectClipRect(memDc, m_pinnedEndX, 0, m_scrollViewportRight, h);
+        for (size_t i = 0; i < m_layouts.size() && i < m_items.size(); ++i) {
+            if (!m_items[i].pinned &&
+                m_layouts[i].tabRect.right > m_pinnedEndX &&
+                m_layouts[i].tabRect.left < m_scrollViewportRight) {
+                drawTab(i);
+            }
+        }
+        RestoreDC(memDc, savedDc);
+    } else {
+        for (size_t i = 0; i < m_layouts.size() && i < m_items.size(); ++i) {
+            if (!m_items[i].pinned) {
+                drawTab(i);
+            }
         }
     }
 
     // '+' New Tab button
     if (m_hover.zone == HitZone::NewTabButton) {
-        HBRUSH plusBg = CreateSolidBrush(RGB(205, 209, 216));
+        HBRUSH plusBg = CreateSolidBrush(pal.captionHoverBg);
         FillRect(memDc, &m_newTabRect, plusBg);
         DeleteObject(plusBg);
     }
     RECT plusRc = m_newTabRect;
-    SetTextColor(memDc, RGB(60, 64, 67));
+    SetTextColor(memDc, pal.tabTextInactive);
     DrawTextW(memDc, L"+", 1, &plusRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 
+    // 'v' Tab List overflow button
+    if (m_hasOverflow) {
+        if (m_hover.zone == HitZone::TabListButton) {
+            HBRUSH listBg = CreateSolidBrush(pal.captionHoverBg);
+            FillRect(memDc, &m_tabListBtnRect, listBg);
+            DeleteObject(listBg);
+        }
+        if (m_iconFont) {
+            SelectObject(memDc, m_iconFont.get());
+        }
+        RECT listRc = m_tabListBtnRect;
+        SetTextColor(memDc, pal.tabTextInactive);
+        DrawTextW(memDc, L"\uE70D", 1, &listRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        if (m_font) {
+            SelectObject(memDc, m_font.get());
+        }
+    }
+
     // Caption buttons (Minimize, Maximize/Restore, Close)
-    const COLORREF capGlyphColor = m_windowActive ? RGB(32, 33, 36) : RGB(115, 120, 128);
+    const COLORREF capGlyphColor = m_windowActive ? pal.captionGlyph : pal.captionGlyphInactive;
     auto paintCapBtn = [&](HitZone zone, const RECT& r, bool isClose) {
-        const bool hov = (m_hover.zone == zone);
+        const bool hov = (m_hover.zone == zone) || (zone == HitZone::MaxButton && m_externalMaxHover);
         if (hov) {
-            HBRUSH br = CreateSolidBrush(isClose ? RGB(232, 17, 35) : RGB(205, 209, 216));
+            HBRUSH br = CreateSolidBrush(isClose ? pal.captionCloseHoverBg : pal.captionHoverBg);
             FillRect(memDc, &r, br);
             DeleteObject(br);
         }
@@ -428,10 +852,62 @@ void TabStrip::Paint(HDC hdc) {
     DeleteDC(memDc);
 }
 
+void TabStrip::UpdateFileDropTarget(POINT /*screenPt*/, int targetTabIndex) {
+    if (m_fileDropTabIndex == targetTabIndex) {
+        return;
+    }
+    m_fileDropTabIndex = targetTabIndex;
+    if (m_hwnd && IsWindow(m_hwnd)) {
+        KillTimer(m_hwnd, kDragSwitchTimerId);
+        if (targetTabIndex >= 0 && static_cast<size_t>(targetTabIndex) < m_items.size() &&
+            !m_items[static_cast<size_t>(targetTabIndex)].active) {
+            SetTimer(m_hwnd, kDragSwitchTimerId, kDragSwitchDelayMs, nullptr);
+        }
+        InvalidateRect(m_hwnd, nullptr, FALSE);
+    }
+}
+
+void TabStrip::ClearFileDropTarget() {
+    if (m_hwnd && IsWindow(m_hwnd)) {
+        KillTimer(m_hwnd, kDragSwitchTimerId);
+    }
+    if (m_fileDropTabIndex != -1) {
+        m_fileDropTabIndex = -1;
+        if (m_hwnd && IsWindow(m_hwnd)) {
+            InvalidateRect(m_hwnd, nullptr, FALSE);
+        }
+    }
+}
+
 LRESULT TabStrip::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
     switch (msg) {
     case WM_ERASEBKGND:
         return 1;
+
+    case WM_DESTROY:
+        if (m_dropTarget) {
+            m_dropTarget->Detach();
+        }
+        KillTimer(m_hwnd, kDragSwitchTimerId);
+        RevokeDragDrop(m_hwnd);
+        if (m_tooltipHwnd && IsWindow(m_tooltipHwnd)) {
+            DestroyWindow(m_tooltipHwnd);
+            m_tooltipHwnd = nullptr;
+        }
+        return 0;
+
+    case WM_TIMER:
+        if (wParam == kDragSwitchTimerId) {
+            KillTimer(m_hwnd, kDragSwitchTimerId);
+            if (m_fileDropTabIndex >= 0 &&
+                static_cast<size_t>(m_fileDropTabIndex) < m_items.size() &&
+                !m_items[static_cast<size_t>(m_fileDropTabIndex)].active &&
+                m_callbacks.onSelectTab) {
+                m_callbacks.onSelectTab(static_cast<size_t>(m_fileDropTabIndex));
+            }
+            return 0;
+        }
+        break;
 
     case WM_NCHITTEST: {
         POINT screenPt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
@@ -440,7 +916,9 @@ LRESULT TabStrip::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
         if (!m_maximized && pt.y < Scale(4)) {
             return HTTRANSPARENT;
         }
-        if (HitTest(pt).zone == HitZone::None) {
+        const HitResult hit = HitTest(pt);
+        // Let MainWindow return HTMAXBUTTON for Win11 Snap Layouts!
+        if (hit.zone == HitZone::None || hit.zone == HitZone::MaxButton) {
             return HTTRANSPARENT;
         }
         return HTCLIENT;
@@ -452,6 +930,21 @@ LRESULT TabStrip::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
         Paint(hdc);
         EndPaint(m_hwnd, &ps);
         return 0;
+    }
+
+    case WM_MOUSEWHEEL: {
+        if (m_hasOverflow && m_maxScrollOffsetPx > 0) {
+            const int delta = GET_WHEEL_DELTA_WPARAM(wParam);
+            const int step = MulDiv(-delta, Scale(60), WHEEL_DELTA);
+            const int next = std::clamp(m_scrollOffsetPx + step, 0, m_maxScrollOffsetPx);
+            if (next != m_scrollOffsetPx) {
+                m_scrollOffsetPx = next;
+                RecomputeLayouts();
+                InvalidateRect(m_hwnd, nullptr, FALSE);
+            }
+            return 0;
+        }
+        break;
     }
 
     case WM_MOUSEMOVE: {
@@ -503,6 +996,7 @@ LRESULT TabStrip::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
         HitResult hit = HitTest(pt);
         if (hit.zone != m_hover.zone || hit.index != m_hover.index) {
             m_hover = hit;
+            UpdateTooltip(hit);
             InvalidateRect(m_hwnd, nullptr, FALSE);
         }
         return 0;
@@ -510,6 +1004,7 @@ LRESULT TabStrip::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
 
     case WM_MOUSELEAVE:
         m_trackingMouse = false;
+        UpdateTooltip(HitResult{});
         if (m_hover.zone != HitZone::None) {
             m_hover = {};
             InvalidateRect(m_hwnd, nullptr, FALSE);
@@ -531,6 +1026,10 @@ LRESULT TabStrip::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             }
         } else if (hit.zone == HitZone::NewTabButton && m_callbacks.onNewTab) {
             m_callbacks.onNewTab();
+        } else if (hit.zone == HitZone::TabListButton && m_callbacks.onShowTabListMenu) {
+            POINT screenPt{m_tabListBtnRect.right, m_tabListBtnRect.bottom + 2};
+            ClientToScreen(m_hwnd, &screenPt);
+            m_callbacks.onShowTabListMenu(screenPt);
         } else if (hit.zone == HitZone::MinButton && m_callbacks.onMinimize) {
             m_callbacks.onMinimize();
         } else if (hit.zone == HitZone::MaxButton && m_callbacks.onMaximizeRestore) {
@@ -595,8 +1094,9 @@ LRESULT TabStrip::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
     }
 
     default:
-        return DefWindowProcW(m_hwnd, msg, wParam, lParam);
+        break;
     }
+    return DefWindowProcW(m_hwnd, msg, wParam, lParam);
 }
 
 }  // namespace etab

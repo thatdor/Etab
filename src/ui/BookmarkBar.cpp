@@ -1,7 +1,10 @@
 #include "ui/BookmarkBar.h"
 
+#include "app/I18n.h"
+#include "shell/FileOps.h"
 #include "shell/PidlUtils.h"
 #include "ui/InputDialog.h"
+#include "ui/Theme.h"
 
 #include <commctrl.h>
 #include <shellapi.h>
@@ -67,26 +70,80 @@ public:
         return c;
     }
 
-    IFACEMETHODIMP DragEnter(IDataObject* pDataObj, DWORD /*grfKeyState*/, POINTL pt, DWORD* pdwEffect) noexcept override {
+    IFACEMETHODIMP DragEnter(IDataObject* pDataObj, DWORD grfKeyState, POINTL pt, DWORD* pdwEffect) noexcept override {
         if (!pdwEffect) return E_POINTER;
-        m_canAccept = HasValidHDrop(pDataObj);
-        if (m_canAccept && m_owner) {
-            *pdwEffect = DROPEFFECT_LINK;
-            m_owner->UpdateDropFeedback(POINT{pt.x, pt.y});
-        } else {
-            *pdwEffect = DROPEFFECT_NONE;
+        m_canAccept = false;
+        m_dragAllDirs = false;
+        m_firstDragPath.clear();
+        if (pDataObj && HasValidHDrop(pDataObj)) {
+            m_canAccept = true;
+            FORMATETC fmt{CF_HDROP, nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL};
+            STGMEDIUM stg{};
+            if (SUCCEEDED(pDataObj->GetData(&fmt, &stg))) {
+                if (stg.tymed == TYMED_HGLOBAL && stg.hGlobal) {
+                    HDROP hDrop = static_cast<HDROP>(GlobalLock(stg.hGlobal));
+                    if (hDrop) {
+                        const UINT count = DragQueryFileW(hDrop, 0xFFFFFFFF, nullptr, 0);
+                        m_dragAllDirs = (count > 0);
+                        for (UINT i = 0; i < count; ++i) {
+                            const UINT len = DragQueryFileW(hDrop, i, nullptr, 0);
+                            if (len == 0) continue;
+                            std::wstring p(len + 1, L'\0');
+                            if (DragQueryFileW(hDrop, i, p.data(), len + 1) > 0) {
+                                p.resize(len);
+                                if (m_firstDragPath.empty()) {
+                                    m_firstDragPath = p;
+                                }
+                                const DWORD attrs = GetFileAttributesW(p.c_str());
+                                if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+                                    m_dragAllDirs = false;
+                                }
+                            }
+                        }
+                        GlobalUnlock(stg.hGlobal);
+                    }
+                }
+                ReleaseStgMedium(&stg);
+            }
         }
-        return S_OK;
+        return DragOver(grfKeyState, pt, pdwEffect);
     }
 
-    IFACEMETHODIMP DragOver(DWORD /*grfKeyState*/, POINTL pt, DWORD* pdwEffect) noexcept override {
+    IFACEMETHODIMP DragOver(DWORD grfKeyState, POINTL pt, DWORD* pdwEffect) noexcept override {
         if (!pdwEffect) return E_POINTER;
-        if (m_canAccept && m_owner) {
-            *pdwEffect = DROPEFFECT_LINK;
-            m_owner->UpdateDropFeedback(POINT{pt.x, pt.y});
-        } else {
+        if (!m_canAccept || !m_owner) {
             *pdwEffect = DROPEFFECT_NONE;
+            return S_OK;
         }
+
+        const bool forceFileOp = (grfKeyState & (MK_CONTROL | MK_SHIFT)) != 0;
+        if (!m_dragAllDirs || forceFileOp) {
+            const std::string targetBmId = m_owner->FindFileDropBookmarkTarget(POINT{pt.x, pt.y}, !m_dragAllDirs);
+            if (!targetBmId.empty()) {
+                m_owner->UpdateFileTransferFeedback(targetBmId);
+                if (grfKeyState & MK_CONTROL) {
+                    *pdwEffect = DROPEFFECT_COPY;
+                } else if (grfKeyState & MK_SHIFT) {
+                    *pdwEffect = DROPEFFECT_MOVE;
+                } else {
+                    const BookmarkNode* node = m_owner->m_model ? m_owner->m_model->FindNode(targetBmId) : nullptr;
+                    const bool sameVol = (node && !m_firstDragPath.empty())
+                                             ? AreOnSameVolume(m_firstDragPath, node->path)
+                                             : false;
+                    *pdwEffect = sameVol ? DROPEFFECT_MOVE : DROPEFFECT_COPY;
+                }
+                return S_OK;
+            }
+        }
+
+        if (!m_dragAllDirs) {
+            m_owner->ClearDropFeedback();
+            *pdwEffect = DROPEFFECT_NONE;
+            return S_OK;
+        }
+
+        *pdwEffect = DROPEFFECT_LINK;
+        m_owner->UpdateDropFeedback(POINT{pt.x, pt.y});
         return S_OK;
     }
 
@@ -95,15 +152,23 @@ public:
             m_owner->ClearDropFeedback();
         }
         m_canAccept = false;
+        m_dragAllDirs = false;
+        m_firstDragPath.clear();
         return S_OK;
     }
 
-    IFACEMETHODIMP Drop(IDataObject* pDataObj, DWORD /*grfKeyState*/, POINTL pt, DWORD* pdwEffect) noexcept override {
+    IFACEMETHODIMP Drop(IDataObject* pDataObj, DWORD grfKeyState, POINTL pt, DWORD* pdwEffect) noexcept override {
         if (!pdwEffect) return E_POINTER;
         *pdwEffect = DROPEFFECT_NONE;
         if (!m_owner || !pDataObj) {
             return S_OK;
         }
+
+        const bool forceFileOp = (grfKeyState & (MK_CONTROL | MK_SHIFT)) != 0;
+        const std::string targetBmId =
+            (!m_dragAllDirs || forceFileOp)
+                ? m_owner->FindFileDropBookmarkTarget(POINT{pt.x, pt.y}, !m_dragAllDirs)
+                : std::string{};
 
         FORMATETC fmt{CF_HDROP, nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL};
         STGMEDIUM stg{};
@@ -111,7 +176,35 @@ public:
             if (stg.tymed == TYMED_HGLOBAL && stg.hGlobal) {
                 HDROP hDrop = static_cast<HDROP>(GlobalLock(stg.hGlobal));
                 if (hDrop) {
-                    if (m_owner->HandleDropFiles(hDrop, POINT{pt.x, pt.y})) {
+                    if (!targetBmId.empty()) {
+                        const BookmarkNode* node = m_owner->m_model ? m_owner->m_model->FindNode(targetBmId) : nullptr;
+                        if (node && !node->path.empty() && m_owner->m_callbacks.onDropFilesOnBookmark) {
+                            std::vector<std::wstring> files;
+                            const UINT count = DragQueryFileW(hDrop, 0xFFFFFFFF, nullptr, 0);
+                            for (UINT i = 0; i < count; ++i) {
+                                const UINT len = DragQueryFileW(hDrop, i, nullptr, 0);
+                                if (len == 0) continue;
+                                std::wstring p(len + 1, L'\0');
+                                if (DragQueryFileW(hDrop, i, p.data(), len + 1) > 0) {
+                                    p.resize(len);
+                                    files.push_back(std::move(p));
+                                }
+                            }
+                            if (!files.empty()) {
+                                bool isMove = false;
+                                if (grfKeyState & MK_CONTROL) {
+                                    isMove = false;
+                                } else if (grfKeyState & MK_SHIFT) {
+                                    isMove = true;
+                                } else {
+                                    isMove = AreOnSameVolume(files.front(), node->path);
+                                }
+                                *pdwEffect = isMove ? DROPEFFECT_MOVE : DROPEFFECT_COPY;
+                                m_owner->ClearDropFeedback();
+                                m_owner->m_callbacks.onDropFilesOnBookmark(node->path, files, isMove);
+                            }
+                        }
+                    } else if (m_owner->HandleDropFiles(hDrop, POINT{pt.x, pt.y})) {
                         *pdwEffect = DROPEFFECT_LINK;
                     }
                     GlobalUnlock(stg.hGlobal);
@@ -122,6 +215,8 @@ public:
 
         m_owner->ClearDropFeedback();
         m_canAccept = false;
+        m_dragAllDirs = false;
+        m_firstDragPath.clear();
         return S_OK;
     }
 
@@ -137,6 +232,8 @@ private:
     std::atomic<ULONG> m_refCount{1};
     BookmarkBar* m_owner = nullptr;
     bool m_canAccept = false;
+    bool m_dragAllDirs = false;
+    std::wstring m_firstDragPath;
 };
 
 BookmarkBar::BookmarkBar() = default;
@@ -314,6 +411,15 @@ void BookmarkBar::SetDpi(UINT dpi) {
     }
 }
 
+void BookmarkBar::SetDarkMode(bool dark) {
+    if (m_darkMode != dark) {
+        m_darkMode = dark;
+        if (m_hwnd && IsWindow(m_hwnd)) {
+            InvalidateRect(m_hwnd, nullptr, FALSE);
+        }
+    }
+}
+
 void BookmarkBar::SetMaxButtonWidthDip(int dip) {
     m_maxButtonWidthDip = std::clamp(dip, 40, 400);
     RecomputeLayouts();
@@ -444,16 +550,18 @@ void BookmarkBar::Paint(HDC hdc) {
         return;
     }
 
+    const ThemePalette& pal = GetThemePalette(m_darkMode);
+
     HDC memDc = CreateCompatibleDC(hdc);
     HBITMAP memBmp = CreateCompatibleBitmap(hdc, w, h);
     HGDIOBJ oldBmp = SelectObject(memDc, memBmp);
     HGDIOBJ oldFont = m_font ? SelectObject(memDc, m_font.get()) : nullptr;
 
-    HBRUSH bgBrush = CreateSolidBrush(RGB(255, 255, 255));
+    HBRUSH bgBrush = CreateSolidBrush(pal.barBg);
     FillRect(memDc, &rc, bgBrush);
     DeleteObject(bgBrush);
 
-    HPEN divPen = CreatePen(PS_SOLID, 1, RGB(218, 220, 224));
+    HPEN divPen = CreatePen(PS_SOLID, 1, pal.barDivider);
     HGDIOBJ oldPen = SelectObject(memDc, divPen);
     MoveToEx(memDc, 0, h - 1, nullptr);
     LineTo(memDc, w, h - 1);
@@ -470,13 +578,23 @@ void BookmarkBar::Paint(HDC hdc) {
             const auto& node = roots[lay.rootIndex];
             const bool hovered = (m_hover.kind == HitKind::Item && m_hover.rootIndex == lay.rootIndex);
             const bool dropFolderTarget = m_dragOverActive && !m_dropTargetFolderId.empty() && m_dropTargetFolderId == node.id;
+            const bool dropFileTarget = m_dragOverActive && !m_dropTargetBookmarkId.empty() && m_dropTargetBookmarkId == node.id;
 
-            if (dropFolderTarget) {
-                HBRUSH dropBr = CreateSolidBrush(RGB(210, 227, 252));
+            if (dropFolderTarget || dropFileTarget) {
+                HBRUSH dropBr = CreateSolidBrush(pal.accentFill);
                 FillRect(memDc, &lay.rect, dropBr);
                 DeleteObject(dropBr);
+                if (dropFileTarget) {
+                    HPEN dp = CreatePen(PS_SOLID, 1, pal.dropTargetHighlight);
+                    HGDIOBJ prevP = SelectObject(memDc, dp);
+                    HGDIOBJ prevB = SelectObject(memDc, GetStockObject(NULL_BRUSH));
+                    Rectangle(memDc, lay.rect.left, lay.rect.top, lay.rect.right, lay.rect.bottom);
+                    SelectObject(memDc, prevB);
+                    SelectObject(memDc, prevP);
+                    DeleteObject(dp);
+                }
             } else if (hovered) {
-                HBRUSH hovBr = CreateSolidBrush(RGB(232, 234, 237));
+                HBRUSH hovBr = CreateSolidBrush(pal.btnHoverBg);
                 FillRect(memDc, &lay.rect, hovBr);
                 DeleteObject(hovBr);
             }
@@ -500,7 +618,7 @@ void BookmarkBar::Paint(HDC hdc) {
             const int rightPad =
                 (node.type == BookmarkNodeType::Folder) ? Scale(kFolderRightPadDip) : Scale(kBookmarkRightPadDip);
             RECT tr{textLeft, lay.rect.top, lay.rect.right - rightPad, lay.rect.bottom};
-            SetTextColor(memDc, RGB(60, 64, 67));
+            SetTextColor(memDc, pal.textPrimary);
             const std::wstring& label = node.title.empty() ? node.path : node.title;
             if (tr.right > tr.left && !label.empty()) {
                 RECT calcRc{};
@@ -545,8 +663,8 @@ void BookmarkBar::Paint(HDC hdc) {
                     {cx + hw, cy - hh + 1},
                     {cx, cy + hh},
                 };
-                HBRUSH triBrush = CreateSolidBrush(RGB(95, 99, 104));
-                HPEN triPen = CreatePen(PS_SOLID, 1, RGB(95, 99, 104));
+                HBRUSH triBrush = CreateSolidBrush(pal.textSecondary);
+                HPEN triPen = CreatePen(PS_SOLID, 1, pal.textSecondary);
                 HGDIOBJ prevTriBr = SelectObject(memDc, triBrush);
                 HGDIOBJ prevTriPen = SelectObject(memDc, triPen);
                 Polygon(memDc, tri, 3);
@@ -560,17 +678,17 @@ void BookmarkBar::Paint(HDC hdc) {
 
     if (m_hasOverflow) {
         if (m_hover.kind == HitKind::Overflow) {
-            HBRUSH hovBr = CreateSolidBrush(RGB(232, 234, 237));
+            HBRUSH hovBr = CreateSolidBrush(pal.btnHoverBg);
             FillRect(memDc, &m_overflowRect, hovBr);
             DeleteObject(hovBr);
         }
         RECT orRc = m_overflowRect;
-        SetTextColor(memDc, RGB(60, 64, 67));
+        SetTextColor(memDc, pal.textPrimary);
         DrawTextW(memDc, L"\u00BB", 1, &orRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
     }
 
     if (m_dragOverActive && m_dropInsertX >= 0) {
-        HPEN insPen = CreatePen(PS_SOLID, Scale(2), RGB(26, 115, 232));
+        HPEN insPen = CreatePen(PS_SOLID, Scale(2), pal.dropTargetHighlight);
         HGDIOBJ prevPen = SelectObject(memDc, insPen);
         MoveToEx(memDc, m_dropInsertX, Scale(3), nullptr);
         LineTo(memDc, m_dropInsertX, h - Scale(4));
@@ -862,6 +980,54 @@ void BookmarkBar::OnBookmarkMutated() {
     }
 }
 
+std::string BookmarkBar::FindFileDropBookmarkTarget(POINT screenPt, bool requireCenter) const {
+    if (!m_hwnd || !m_model) {
+        return {};
+    }
+    POINT pt = screenPt;
+    ScreenToClient(m_hwnd, &pt);
+    const HitResult hit = HitTest(pt);
+    if (hit.kind != HitKind::Item || hit.rootIndex >= m_model->Roots().size()) {
+        return {};
+    }
+    const auto& node = m_model->Roots()[hit.rootIndex];
+    if (node.type != BookmarkNodeType::Bookmark || node.path.empty()) {
+        return {};
+    }
+    const DWORD attrs = GetFileAttributesW(node.path.c_str());
+    if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+        return {};
+    }
+    if (!requireCenter) {
+        for (const auto& lay : m_layouts) {
+            if (lay.rootIndex == hit.rootIndex) {
+                const int w = std::max<int>(1, lay.rect.right - lay.rect.left);
+                const int edge = std::clamp(w * 20 / 100, Scale(5), Scale(12));
+                if (pt.x <= lay.rect.left + edge || pt.x >= lay.rect.right - edge) {
+                    return {};
+                }
+                break;
+            }
+        }
+    }
+    return node.id;
+}
+
+void BookmarkBar::UpdateFileTransferFeedback(const std::string& targetBookmarkId) {
+    if (m_dragOverActive && m_dropTargetBookmarkId == targetBookmarkId &&
+        m_dropInsertX == -1 && m_dropTargetFolderId.empty()) {
+        return;
+    }
+    m_dragOverActive = true;
+    m_dropInsertX = -1;
+    m_dropInsertIndex = -1;
+    m_dropTargetFolderId.clear();
+    m_dropTargetBookmarkId = targetBookmarkId;
+    if (m_hwnd && IsWindow(m_hwnd)) {
+        InvalidateRect(m_hwnd, nullptr, FALSE);
+    }
+}
+
 void BookmarkBar::UpdateDropFeedback(POINT screenPt, const std::string& dragNodeId) {
     if (!m_hwnd || !m_model) {
         return;
@@ -873,6 +1039,7 @@ void BookmarkBar::UpdateDropFeedback(POINT screenPt, const std::string& dragNode
     m_dropInsertX = -1;
     m_dropInsertIndex = -1;
     m_dropTargetFolderId.clear();
+    m_dropTargetBookmarkId.clear();
 
     const auto& roots = m_model->Roots();
     for (const auto& lay : m_layouts) {
@@ -926,6 +1093,7 @@ void BookmarkBar::ClearDropFeedback() {
     m_dropInsertX = -1;
     m_dropInsertIndex = -1;
     m_dropTargetFolderId.clear();
+    m_dropTargetBookmarkId.clear();
     if (m_hwnd && IsWindow(m_hwnd)) {
         InvalidateRect(m_hwnd, nullptr, FALSE);
     }

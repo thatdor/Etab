@@ -1,13 +1,24 @@
 #pragma once
 
+#include "app/I18n.h"
+#include "ui/Theme.h"
+
 #include <filesystem>
 #include <string>
+#include <utility>
+#include <vector>
 
 namespace etab {
 
 enum class BookmarkClipMode {
     Left,
     Right,
+};
+
+enum class CloseLastTabBehavior {
+    Exit,
+    OpenDefaultTab,
+    MinimizeToTray,
 };
 
 struct AppConfig {
@@ -29,6 +40,17 @@ struct AppConfig {
 
     // M4 optional integration (default OFF)
     bool intercept_win_e = false;
+
+    // M5 extensions
+    ThemeMode theme_mode = ThemeMode::System;
+    AppLanguage language = AppLanguage::Auto;
+    bool show_nav_pane = true;
+    bool show_preview_pane = false;
+    bool show_details_pane = false;
+    bool close_to_tray = false;
+    CloseLastTabBehavior close_last_tab_behavior = CloseLastTabBehavior::Exit;
+    bool start_with_windows = false;
+    std::vector<std::pair<std::wstring, std::wstring>> address_aliases;
 };
 
 AppConfig LoadAppConfig(const std::filesystem::path& path);

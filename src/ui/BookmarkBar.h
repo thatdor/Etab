@@ -24,6 +24,8 @@ struct BookmarkBarCallbacks {
     std::function<std::pair<std::wstring, std::wstring>()> getCurrentFolderInfo;
     std::function<void()> onHideBookmarkBar;
     std::function<void()> onBookmarksChanged;
+    std::function<void(const std::wstring& targetDir, const std::vector<std::wstring>& files, bool move)>
+        onDropFilesOnBookmark;
 };
 
 class BookmarkBar {
@@ -48,6 +50,7 @@ public:
     void SetBounds(int x, int y, int width, int height);
     void SetVisible(bool visible);
     void SetDpi(UINT dpi);
+    void SetDarkMode(bool dark);
     void SetMaxButtonWidthDip(int dip);
     void SetClipMode(BookmarkClipMode mode);
     void SetCloseMenuOnMiddleClick(bool closeOnMiddle);
@@ -95,6 +98,8 @@ private:
     void OnBookmarkMutated();
 
     // Drag & drop helpers
+    std::string FindFileDropBookmarkTarget(POINT screenPt, bool requireCenter) const;
+    void UpdateFileTransferFeedback(const std::string& targetBookmarkId);
     void UpdateDropFeedback(POINT screenPt, const std::string& dragNodeId = {});
     void ClearDropFeedback();
     bool HandleDropFiles(HDROP hDrop, POINT screenPt);
@@ -106,6 +111,7 @@ private:
     HWND m_hwnd = nullptr;
     HWND m_tooltipHwnd = nullptr;
     UINT m_dpi = 96;
+    bool m_darkMode = false;
     wil::unique_hfont m_font;
 
     BookmarkModel* m_model = nullptr;
@@ -131,6 +137,7 @@ private:
     int m_dropInsertX = -1;
     int m_dropInsertIndex = -1;
     std::string m_dropTargetFolderId;
+    std::string m_dropTargetBookmarkId;
 
     // Internal bookmark drag state
     bool m_mouseDownItem = false;

@@ -18,13 +18,25 @@ public:
     virtual ~IMouseHookHost() = default;
     virtual HWND GetMainHwnd() const = 0;
     virtual HWND GetActiveViewContainerHwnd() const = 0;
+    virtual bool IsAnyViewContainerHwnd(HWND hwnd) const {
+        const HWND c = GetActiveViewContainerHwnd();
+        return c && (hwnd == c || IsChild(c, hwnd));
+    }
     virtual std::wstring GetActiveFolderFileSystemPath() const = 0;
     virtual BookmarkMenuController* GetBookmarkMenuController() = 0;
     virtual bool IsBlankDoubleClickGoUpEnabled() const = 0;
+    virtual void OnMouseDownInWindow(HWND /*hwnd*/) {}
     virtual void RequestGoUpFromHook() = 0;
     virtual void RequestGoBackFromHook() = 0;
     virtual void RequestGoForwardFromHook() = 0;
     virtual void RequestOpenBackgroundFolderFromHook(const std::wstring& path) = 0;
+    virtual void RequestOpenBackgroundItemFromHook(const std::wstring& itemName,
+                                                   const std::wstring& fallbackPath) {
+        (void)itemName;
+        if (!fallbackPath.empty()) {
+            RequestOpenBackgroundFolderFromHook(fallbackPath);
+        }
+    }
 };
 
 class MouseHookManager {
@@ -41,6 +53,7 @@ public:
     // Exposed for automated UIA blank-hit testing.
     bool IsPointOnBlankFileView(POINT screenPt);
     std::wstring TryGetFolderPathAtPoint(POINT screenPt);
+    std::wstring TryGetListItemNameAtPoint(POINT screenPt);
 
 private:
     bool EnsureUiaInitialized();
@@ -57,6 +70,7 @@ private:
     ULONGLONG m_lastClickTime = 0;
     POINT m_lastClickPt{};
     HWND m_lastClickHwnd = nullptr;
+    bool m_lastClickWasBlank = false;
 };
 
 }  // namespace etab

@@ -62,8 +62,13 @@ IFACEMETHODIMP ExplorerSite::GetPaneState(REFEXPLORERPANE ep, EXPLORERPANESTATE*
     m_paneQueryCount.fetch_add(1, std::memory_order_relaxed);
 
     if (IsEqualGUID(ep, EP_NavPane)) {
-        m_navPaneAllowedCount.fetch_add(1, std::memory_order_relaxed);
-        *peps = EPS_DEFAULT_ON | EPS_INITIALSTATE;
+        const bool show = m_host ? m_host->IsNavPaneVisible() : true;
+        if (show) {
+            m_navPaneAllowedCount.fetch_add(1, std::memory_order_relaxed);
+            *peps = EPS_DEFAULT_ON | EPS_FORCE;
+        } else {
+            *peps = EPS_DEFAULT_OFF | EPS_FORCE;
+        }
         return S_OK;
     }
 
@@ -73,13 +78,23 @@ IFACEMETHODIMP ExplorerSite::GetPaneState(REFEXPLORERPANE ep, EXPLORERPANESTATE*
         return S_OK;
     }
 
+    if (IsEqualGUID(ep, EP_PreviewPane)) {
+        const bool show = m_host ? m_host->IsPreviewPaneVisible() : false;
+        *peps = (show ? EPS_DEFAULT_ON : EPS_DEFAULT_OFF) | EPS_FORCE;
+        return S_OK;
+    }
+
+    if (IsEqualGUID(ep, EP_DetailsPane)) {
+        const bool show = m_host ? m_host->IsDetailsPaneVisible() : false;
+        *peps = (show ? EPS_DEFAULT_ON : EPS_DEFAULT_OFF) | EPS_FORCE;
+        return S_OK;
+    }
+
     if (IsEqualGUID(ep, EP_Commands) ||
         IsEqualGUID(ep, EP_Commands_Organize) ||
         IsEqualGUID(ep, EP_Commands_View) ||
         IsEqualGUID(ep, EP_Ribbon) ||
-        IsEqualGUID(ep, EP_QueryPane) ||
-        IsEqualGUID(ep, EP_DetailsPane) ||
-        IsEqualGUID(ep, EP_PreviewPane)) {
+        IsEqualGUID(ep, EP_QueryPane)) {
         if (IsEqualGUID(ep, EP_Ribbon) || IsEqualGUID(ep, EP_Commands)) {
             m_ribbonBlockedCount.fetch_add(1, std::memory_order_relaxed);
         }

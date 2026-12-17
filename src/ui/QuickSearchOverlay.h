@@ -1,14 +1,20 @@
 #pragma once
 
+#include "search/EverythingClient.h"
+#include "search/PinyinIndex.h"
 #include "shell/IconCache.h"
 #include "shell/TabSession.h"
 
 #include <windows.h>
 #include <wil/resource.h>
 
+#include <atomic>
 #include <functional>
+#include <mutex>
 #include <string>
 #include <string_view>
+#include <thread>
+#include <utility>
 #include <vector>
 
 namespace etab {
@@ -17,6 +23,7 @@ struct QuickSearchCallbacks {
     std::function<void(const ViewItemEntry& item)> onHighlightItem;
     std::function<void(const ViewItemEntry& item)> onActivateItem;
     std::function<void(const ViewItemEntry& item)> onLocateItem;
+    std::function<void(const std::wstring& fullPath)> onDeepLocatePath;
     std::function<void(const ViewItemEntry& item)> onCopyItemPath;
     std::function<void(bool restoreViewFocus)> onDismissed;
 };
@@ -36,9 +43,12 @@ public:
               std::vector<ViewItemEntry> items,
               std::wstring initialQuery,
               bool closeOnEmptyBackspace,
-              QuickSearchCallbacks callbacks);
+              QuickSearchCallbacks callbacks,
+              std::wstring scopeFolderPath = {});
+    void AppendItems(std::vector<ViewItemEntry> extraItems);
     void Hide(bool restoreViewFocus = false);
     void Reposition(const RECT& viewBoundsScreen, UINT dpi);
+    void SetDarkMode(bool dark);
 
     bool IsOpen() const noexcept;
     HWND Hwnd() const noexcept { return m_hwnd; }
@@ -62,17 +72,21 @@ public:
 private:
     struct IndexedItemMeta {
         std::wstring lowerName;
-        std::wstring pinyinInitials;
+        PinyinText pinyin;
     };
 
     struct MatchEntry {
         size_t itemIndex = 0;
         int score = 0;
+        std::vector<std::pair<size_t, size_t>> highlightRanges;
     };
 
     int Scale(int dip) const noexcept;
     void RebuildFonts();
     void Refilter();
+    void ScheduleDeepSearch(const std::wstring& deepQuery);
+    void CancelDeepSearch();
+    void StartDeepSearchThread(uint64_t gen, std::wstring deepQuery);
     void UpdateWindowGeometry();
     void Paint(HDC hdc);
     int HitTestRow(POINT clientPt) const noexcept;
@@ -88,21 +102,37 @@ private:
     HWND m_hwnd = nullptr;
     HWND m_editHwnd = nullptr;
     UINT m_dpi = 96;
+    bool m_darkMode = false;
     RECT m_viewBoundsScreen{};
     IconCache* m_iconCache = nullptr;
+    std::wstring m_scopeFolderPath;
 
     wil::unique_hfont m_font;
+    wil::unique_hfont m_boldFont;
     wil::unique_hfont m_badgeFont;
     wil::unique_hfont m_iconFont;
     wil::unique_hbrush m_editBgBrush;
 
     std::vector<ViewItemEntry> m_items;
     std::vector<IndexedItemMeta> m_itemMeta;
+    std::vector<ViewItemEntry> m_deepItems;
     std::vector<MatchEntry> m_matches;
     std::wstring m_query;
     size_t m_selectedIndex = 0;
     size_t m_scrollOffset = 0;
     int m_hoverRow = -1;
+
+    bool m_deepSearchMode = false;
+    bool m_deepSearching = false;
+    bool m_deepUsedEverything = false;
+    std::wstring m_pendingDeepQuery;
+    uint64_t m_deepGeneration = 0;
+    std::atomic<bool> m_deepCancel{false};
+    std::thread m_deepThread;
+    std::mutex m_deepMutex;
+    uint64_t m_readyDeepGen = 0;
+    bool m_readyUsedEverything = false;
+    std::vector<DeepSearchResult> m_readyDeepResults;
 
     bool m_closeOnEmptyBackspace = false;
     bool m_suppressDeactivate = false;
