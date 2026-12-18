@@ -19,7 +19,7 @@ struct PaneVisibilityConfig {
 class IExplorerSiteHost {
 public:
     virtual ~IExplorerSiteHost() = default;
-    virtual void OnNavigationPending(PCIDLIST_ABSOLUTE pidl) = 0;
+    virtual bool OnNavigationPending(PCIDLIST_ABSOLUTE pidl) = 0;
     virtual void OnViewCreated(IShellView* view) = 0;
     virtual void OnNavigationComplete(PCIDLIST_ABSOLUTE pidl) = 0;
     virtual void OnNavigationFailed(PCIDLIST_ABSOLUTE pidl) = 0;

@@ -18,6 +18,24 @@ void IconCache::SetMaxEntries(size_t maxEntries) {
     EvictOverflowLocked();
 }
 
+void IconCache::TrimToEntries(size_t targetEntries) {
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        while (m_cache.size() > targetEntries && !m_lruOrder.empty()) {
+            const std::wstring& oldestKey = m_lruOrder.back();
+            auto it = m_cache.find(oldestKey);
+            if (it != m_cache.end()) {
+                if (it->second.icon) {
+                    m_retiredIcons.push_back(it->second.icon);
+                }
+                m_cache.erase(it);
+            }
+            m_lruOrder.pop_back();
+        }
+    }
+    FlushRetiredIcons();
+}
+
 size_t IconCache::CacheSize() const {
     std::lock_guard<std::mutex> lock(m_mutex);
     return m_cache.size();

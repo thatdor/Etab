@@ -35,6 +35,7 @@ struct ViewItemEntry {
 class TabSession final : public IExplorerSiteHost {
 public:
     using StateChangedCallback = std::function<void(TabSession&)>;
+    using NavigationPendingCallback = std::function<bool(TabSession&, PCIDLIST_ABSOLUTE)>;
 
     TabSession(uint64_t id,
                PCIDLIST_ABSOLUTE initialPidl,
@@ -48,6 +49,8 @@ public:
 
     TabSession(const TabSession&) = delete;
     TabSession& operator=(const TabSession&) = delete;
+
+    void SetNavigationPendingCallback(NavigationPendingCallback cb) { m_onNavigationPending = std::move(cb); }
 
     bool EnsureInitialized(HWND parentHwnd, const RECT& bounds);
     void Hibernate();
@@ -81,6 +84,7 @@ public:
     bool IsPinned() const noexcept { return m_pinned; }
     void Touch() noexcept { m_lastAccessTick = GetTickCount64(); }
     ULONGLONG LastAccessTick() const noexcept { return m_lastAccessTick; }
+    const std::wstring& SavedSelectedFilePath() const noexcept { return m_savedSelectedFilePath; }
 
     void SetCustomTitle(std::wstring title) { m_customTitle = std::move(title); }
     const std::wstring& CustomTitle() const noexcept { return m_customTitle; }
@@ -116,13 +120,14 @@ public:
     UniquePidl ResolveFolderPidlByDisplayName(std::wstring_view displayName) const;
     bool SelectItemByAbsolutePidl(PCIDLIST_ABSOLUTE absPidl, bool focusView = false);
     bool IsFileViewFocused() const;
+    bool IsNavPaneHwnd(HWND hwnd) const;
     const std::wstring& Title() const noexcept { return m_title; }
     const std::wstring& AddressPath() const noexcept { return m_addressPath; }
     HICON Icon() const;
     const ExplorerSite* Site() const noexcept { return m_site.get(); }
 
     // IExplorerSiteHost
-    void OnNavigationPending(PCIDLIST_ABSOLUTE pidl) override;
+    bool OnNavigationPending(PCIDLIST_ABSOLUTE pidl) override;
     void OnViewCreated(IShellView* view) override;
     void OnNavigationComplete(PCIDLIST_ABSOLUTE pidl) override;
     void OnNavigationFailed(PCIDLIST_ABSOLUTE pidl) override;
@@ -145,6 +150,7 @@ private:
     void ClearPendingSelection();
     void RefreshMetadataFromPidl(PCIDLIST_ABSOLUTE pidl);
     bool NavigateToHistoryIndexWithOp(size_t index, PendingHistoryOp op);
+    HRESULT BrowseToIdListProgrammatic(PCUIDLIST_RELATIVE pidl, UINT flags);
     static void EnsureContainerClassRegistered(HINSTANCE hInst);
     static LRESULT CALLBACK ContainerWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
 
@@ -164,6 +170,8 @@ private:
     COLORREF m_color = 0;
     ULONGLONG m_lastAccessTick = 0;
     StateChangedCallback m_onStateChanged;
+    NavigationPendingCallback m_onNavigationPending;
+    int m_programmaticNavDepth = 0;
 
     HWND m_containerHwnd = nullptr;
     wil::com_ptr<IExplorerBrowser> m_browser;
@@ -174,6 +182,7 @@ private:
     bool m_visible = false;
     uint32_t m_navCompleteCount = 0;
     std::wstring m_pendingSelectFilePath;
+    std::wstring m_savedSelectedFilePath;
     int m_pendingSelectRetries = 0;
     bool m_pendingSelectEdit = false;
 

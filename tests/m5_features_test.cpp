@@ -143,11 +143,9 @@ int main() {
         }
         etab::SetAppLanguage(etab::AppLanguage::Auto);
 
-        const auto& lightPal = etab::GetThemePalette(false);
-        const auto& darkPal = etab::GetThemePalette(true);
-        if (lightPal.barBg == darkPal.barBg || !etab::ResolveDarkMode(etab::ThemeMode::Dark) ||
-            etab::ResolveDarkMode(etab::ThemeMode::Light)) {
-            std::printf("[FAIL] Theme palette/resolution failed\n");
+        const auto& lightPal = etab::GetThemePalette();
+        if (lightPal.barBg == lightPal.textPrimary) {
+            std::printf("[FAIL] Theme light palette invalid\n");
             return 1;
         }
         std::printf("[PASS] I18n & Theme system verified\n");
@@ -156,7 +154,6 @@ int main() {
     // 3. AppConfig, SessionStore (alias/color/split_view), WorkspaceProfile roundtrip
     {
         etab::AppConfig cfg;
-        cfg.theme_mode = etab::ThemeMode::Dark;
         cfg.language = etab::AppLanguage::EnUs;
         cfg.show_nav_pane = false;
         cfg.show_preview_pane = true;
@@ -170,8 +167,7 @@ int main() {
             return 1;
         }
         const auto loadedCfg = etab::LoadAppConfig(cfgPath);
-        if (loadedCfg.theme_mode != etab::ThemeMode::Dark ||
-            loadedCfg.language != etab::AppLanguage::EnUs ||
+        if (loadedCfg.language != etab::AppLanguage::EnUs ||
             loadedCfg.show_nav_pane != false ||
             loadedCfg.show_preview_pane != true ||
             loadedCfg.show_details_pane != true ||
@@ -328,7 +324,6 @@ int main() {
     // 8. Live MainWindow: Dual Pane, Duplicate/Alias/Color, Workspaces, CommandPalette, Overflow, CloseLastTab
     {
         etab::AppConfig cfg;
-        cfg.theme_mode = etab::ThemeMode::Dark;
         cfg.close_last_tab_behavior = etab::CloseLastTabBehavior::OpenDefaultTab;
         etab::MainWindow win(cfg, workDir);
         if (!win.Create(SW_SHOWNA, false)) {
@@ -365,6 +360,79 @@ int main() {
             std::printf("[FAIL] Right pane tab operations failed\n");
             return 1;
         }
+
+        // Shared leftmost NavPane in Dual Pane mode:
+        // Right pane hides NavPane; left pane NavPane clicks keep pane 1 active and redirect navigation to pane 1.
+        PumpUntil(2000, [&]() {
+            return win.PaneActiveTab(0) && win.PaneActiveTab(0)->HasCompletedNavigation() &&
+                   win.PaneActiveTab(1) && win.PaneActiveTab(1)->HasCompletedNavigation();
+        });
+        if (!win.PaneActiveTab(0)->IsNavPaneVisible() || win.PaneActiveTab(1)->IsNavPaneVisible()) {
+            std::printf("[FAIL] Dual pane NavPane visibility mismatch (left=%d right=%d)\n",
+                        win.PaneActiveTab(0)->IsNavPaneVisible() ? 1 : 0,
+                        win.PaneActiveTab(1)->IsNavPaneVisible() ? 1 : 0);
+            return 1;
+        }
+        if (!win.PaneActiveTab(1)->Site() || win.PaneActiveTab(1)->Site()->NavPaneAllowedCount() != 0) {
+            std::printf("[FAIL] Right pane should never allow EP_NavPane\n");
+            return 1;
+        }
+        HWND leftNavHwnd = nullptr;
+        EnumChildWindows(
+            win.PaneActiveTab(0)->ContainerHwnd(),
+            [](HWND child, LPARAM lp) -> BOOL {
+                wchar_t cls[64]{};
+                if (GetClassNameW(child, cls, static_cast<int>(std::size(cls))) > 0 &&
+                    (_wcsicmp(cls, L"SysTreeView32") == 0 ||
+                     _wcsicmp(cls, L"NamespaceTreeControl") == 0 ||
+                     _wcsicmp(cls, L"ProperTreeHost") == 0)) {
+                    *reinterpret_cast<HWND*>(lp) = child;
+                    return FALSE;
+                }
+                return TRUE;
+            },
+            reinterpret_cast<LPARAM>(&leftNavHwnd));
+        if (!leftNavHwnd || !win.PaneActiveTab(0)->IsNavPaneHwnd(leftNavHwnd)) {
+            std::printf("[FAIL] Could not find or identify left pane NavPane child HWND (%p)\n",
+                        static_cast<void*>(leftNavHwnd));
+            return 1;
+        }
+        win.OnMouseDownInWindow(leftNavHwnd);
+        if (win.ActivePaneIndex() != 1) {
+            std::printf("[FAIL] Clicking shared left NavPane switched active pane away from right pane\n");
+            return 1;
+        }
+        {
+            const etab::UniquePidl targetPidl = etab::ParsePathToPidl(workDir.wstring());
+            if (!targetPidl) {
+                std::printf("[FAIL] ParsePathToPidl failed for workDir\n");
+                return 1;
+            }
+            const bool allowedLeft = win.PaneActiveTab(0)->OnNavigationPending(targetPidl.get());
+            if (allowedLeft) {
+                std::printf("[FAIL] Expected left pane OnNavigationPending from NavPane to cancel and redirect\n");
+                return 1;
+            }
+            const std::wstring targetNorm = workDir.wstring();
+            const bool redirected = PumpUntil(5000, [&]() {
+                const auto* rightTab = win.PaneActiveTab(1);
+                if (!rightTab) return false;
+                const std::wstring cur = rightTab->CurrentFileSystemPath();
+                return _wcsicmp(cur.c_str(), targetNorm.c_str()) == 0;
+            });
+            if (!redirected) {
+                std::printf("[FAIL] Shared left NavPane navigation did not redirect to right pane (got '%ls')\n",
+                            win.PaneActiveTab(1)->CurrentFileSystemPath().c_str());
+                return 1;
+            }
+            const std::wstring leftPath = win.PaneActiveTab(0)->CurrentFileSystemPath();
+            if (_wcsicmp(leftPath.c_str(), L"C:\\") != 0) {
+                std::printf("[FAIL] Left pane unexpectedly navigated away from C:\\ (got '%ls')\n",
+                            leftPath.c_str());
+                return 1;
+            }
+        }
+        std::printf("[PASS] Shared leftmost NavPane in Dual Pane verified\n");
 
         // Workspace save & switch
         win.SaveCurrentAsWorkspace(L"TestWS");
@@ -420,6 +488,15 @@ int main() {
         win.CloseTab(0);
         if (win.TabCount() != 1 || !IsWindow(win.Hwnd())) {
             std::printf("[FAIL] CloseLastTabBehavior::OpenDefaultTab did not keep window open\n");
+            return 1;
+        }
+
+        // Promoting right pane to left pane restores NavPane visibility
+        win.ToggleSplitView();
+        win.SetActivePane(0);
+        win.CloseTab(0);
+        if (win.IsSplitView() || !win.PaneActiveTab(0) || !win.PaneActiveTab(0)->IsNavPaneVisible()) {
+            std::printf("[FAIL] Promoting right pane to left pane did not restore NavPane visibility\n");
             return 1;
         }
 

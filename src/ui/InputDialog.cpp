@@ -1,7 +1,6 @@
 #include "ui/InputDialog.h"
 
 #include "app/I18n.h"
-#include "ui/Theme.h"
 
 #include <wil/resource.h>
 
@@ -170,7 +169,6 @@ bool RunDialog(HWND owner, std::wstring_view caption, DialogState& st) {
     if (!dlg) {
         return false;
     }
-    ApplyWindowDarkMode(dlg, IsSystemDarkMode());
 
     const int pad = ScaleDip(14, st.dpi);
     const int ctrlW = clientW - pad * 2;

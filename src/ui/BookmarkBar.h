@@ -4,6 +4,7 @@
 #include "app/BookmarkModel.h"
 #include "shell/IconCache.h"
 #include "ui/BookmarkPopupMenu.h"
+#include "ui/Theme.h"
 
 #include <windows.h>
 #include <oleidl.h>
@@ -50,7 +51,6 @@ public:
     void SetBounds(int x, int y, int width, int height);
     void SetVisible(bool visible);
     void SetDpi(UINT dpi);
-    void SetDarkMode(bool dark);
     void SetMaxButtonWidthDip(int dip);
     void SetClipMode(BookmarkClipMode mode);
     void SetCloseMenuOnMiddleClick(bool closeOnMiddle);
@@ -63,6 +63,7 @@ public:
 
     std::optional<RECT> ItemRectForRootIndex(size_t rootIndex) const noexcept;
     HWND Hwnd() const noexcept { return m_hwnd; }
+    void ReleaseBackBuffer() noexcept { m_backBuffer.Reset(); }
 
 private:
     class DropTarget;
@@ -88,6 +89,7 @@ private:
     void RebuildFont();
     void RecomputeLayouts();
     HitResult HitTest(POINT pt) const noexcept;
+    RECT RectForHit(const HitResult& hit) const noexcept;
     void Paint(HDC hdc);
     void UpdateTooltip(const HitResult& hit);
 
@@ -111,7 +113,6 @@ private:
     HWND m_hwnd = nullptr;
     HWND m_tooltipHwnd = nullptr;
     UINT m_dpi = 96;
-    bool m_darkMode = false;
     wil::unique_hfont m_font;
 
     BookmarkModel* m_model = nullptr;
@@ -145,6 +146,7 @@ private:
     size_t m_pressRootIndex = 0;
     std::string m_dragNodeId;
     POINT m_dragStartPt{};
+    GdiBackBuffer m_backBuffer;
 };
 
 }  // namespace etab

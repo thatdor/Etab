@@ -350,15 +350,6 @@ void TabStrip::SetDpi(UINT dpi) {
     }
 }
 
-void TabStrip::SetDarkMode(bool dark) {
-    if (m_darkMode != dark) {
-        m_darkMode = dark;
-        if (m_hwnd && IsWindow(m_hwnd)) {
-            InvalidateRect(m_hwnd, nullptr, FALSE);
-        }
-    }
-}
-
 void TabStrip::SetItems(std::vector<TabStripItem> items) {
     m_items = std::move(items);
     RecomputeLayouts();
@@ -589,6 +580,30 @@ TabStrip::HitResult TabStrip::HitTest(POINT pt) const noexcept {
     return {HitZone::None, 0};
 }
 
+RECT TabStrip::RectForHit(const HitResult& hit) const noexcept {
+    switch (hit.zone) {
+    case HitZone::Tab:
+    case HitZone::CloseButton:
+        if (hit.index < m_layouts.size()) {
+            return m_layouts[hit.index].tabRect;
+        }
+        return {};
+    case HitZone::NewTabButton:
+        return m_newTabRect;
+    case HitZone::TabListButton:
+        return m_tabListBtnRect;
+    case HitZone::MinButton:
+        return m_minRect;
+    case HitZone::MaxButton:
+        return m_maxRect;
+    case HitZone::CloseWinButton:
+        return m_closeWinRect;
+    case HitZone::None:
+    default:
+        return {};
+    }
+}
+
 void TabStrip::UpdateTooltip(const HitResult& hit) {
     if (!m_tooltipHwnd || !m_hwnd) {
         return;
@@ -620,9 +635,9 @@ void TabStrip::DrawCaptionGlyph(HDC hdc, HitZone zone, const RECT& rc, COLORREF 
     const int cy = (rc.top + rc.bottom) / 2;
     const int s = Scale(5);
 
-    HPEN pen = CreatePen(PS_SOLID, std::max(1, Scale(1)), color);
-    HGDIOBJ oldPen = SelectObject(hdc, pen);
+    HGDIOBJ oldPen = SelectObject(hdc, GetStockObject(DC_PEN));
     HGDIOBJ oldBr = SelectObject(hdc, GetStockObject(NULL_BRUSH));
+    const COLORREF prevPen = SetDCPenColor(hdc, color);
 
     if (zone == HitZone::MinButton) {
         MoveToEx(hdc, cx - s, cy, nullptr);
@@ -642,9 +657,11 @@ void TabStrip::DrawCaptionGlyph(HDC hdc, HitZone zone, const RECT& rc, COLORREF 
         LineTo(hdc, cx - s - 1, cy + s + 1);
     }
 
+    if (prevPen != CLR_INVALID) {
+        SetDCPenColor(hdc, prevPen);
+    }
     SelectObject(hdc, oldBr);
     SelectObject(hdc, oldPen);
-    DeleteObject(pen);
 }
 
 void TabStrip::Paint(HDC hdc) {
@@ -656,25 +673,19 @@ void TabStrip::Paint(HDC hdc) {
         return;
     }
 
-    const ThemePalette& pal = GetThemePalette(m_darkMode);
+    const ThemePalette& pal = GetThemePalette();
 
-    HDC memDc = CreateCompatibleDC(hdc);
-    HBITMAP memBmp = CreateCompatibleBitmap(hdc, w, h);
-    HGDIOBJ oldBmp = SelectObject(memDc, memBmp);
+    HDC memDc = m_backBuffer.Begin(hdc, w, h);
+    if (!memDc) {
+        return;
+    }
     HGDIOBJ oldFont = m_font ? SelectObject(memDc, m_font.get()) : nullptr;
 
     const COLORREF stripBg = m_windowActive ? pal.stripBgActive : pal.stripBgInactive;
-    HBRUSH bgBrush = CreateSolidBrush(stripBg);
-    FillRect(memDc, &rc, bgBrush);
-    DeleteObject(bgBrush);
+    FillSolidRect(memDc, rc, stripBg);
 
     // Bottom hairline divider
-    HPEN divPen = CreatePen(PS_SOLID, 1, pal.stripBorder);
-    HGDIOBJ oldPen = SelectObject(memDc, divPen);
-    MoveToEx(memDc, 0, h - 1, nullptr);
-    LineTo(memDc, w, h - 1);
-    SelectObject(memDc, oldPen);
-    DeleteObject(divPen);
+    DrawLineSolid(memDc, 0, h - 1, w, h - 1, pal.stripBorder);
 
     SetBkMode(memDc, TRANSPARENT);
     const int iconSize = Scale(16);
@@ -696,41 +707,31 @@ void TabStrip::Paint(HDC hdc) {
             fillColor = pal.tabHoverBg;
         }
 
-        HBRUSH tabBrush = CreateSolidBrush(fillColor);
-        FillRect(memDc, &layout.tabRect, tabBrush);
-        DeleteObject(tabBrush);
+        FillSolidRect(memDc, layout.tabRect, fillColor);
 
         if (item.hasColor) {
             RECT colorBar{layout.tabRect.left + 1, layout.tabRect.top, layout.tabRect.right - 1, layout.tabRect.top + Scale(3)};
-            HBRUSH cb = CreateSolidBrush(item.color);
-            FillRect(memDc, &colorBar, cb);
-            DeleteObject(cb);
+            FillSolidRect(memDc, colorBar, item.color);
         }
 
         if (isFileDrop) {
-            HPEN dropPen = CreatePen(PS_SOLID, std::max(1, Scale(2)), pal.dropTargetHighlight);
-            HGDIOBJ prevPen = SelectObject(memDc, dropPen);
-            HGDIOBJ prevBr = SelectObject(memDc, GetStockObject(NULL_BRUSH));
-            Rectangle(memDc, layout.tabRect.left, layout.tabRect.top, layout.tabRect.right, layout.tabRect.bottom);
-            SelectObject(memDc, prevBr);
-            SelectObject(memDc, prevPen);
-            DeleteObject(dropPen);
+            const int bw = std::max(1, Scale(2));
+            FillSolidRect(memDc, {layout.tabRect.left, layout.tabRect.top, layout.tabRect.right, layout.tabRect.top + bw}, pal.dropTargetHighlight);
+            FillSolidRect(memDc, {layout.tabRect.left, layout.tabRect.bottom - bw, layout.tabRect.right, layout.tabRect.bottom}, pal.dropTargetHighlight);
+            FillSolidRect(memDc, {layout.tabRect.left, layout.tabRect.top, layout.tabRect.left + bw, layout.tabRect.bottom}, pal.dropTargetHighlight);
+            FillSolidRect(memDc, {layout.tabRect.right - bw, layout.tabRect.top, layout.tabRect.right, layout.tabRect.bottom}, pal.dropTargetHighlight);
         } else if (item.active) {
-            HPEN borderPen = CreatePen(PS_SOLID, 1, pal.stripBorder);
-            HGDIOBJ prevPen = SelectObject(memDc, borderPen);
+            HGDIOBJ prevPen = SelectObject(memDc, GetStockObject(DC_PEN));
+            const COLORREF prevColor = SetDCPenColor(memDc, pal.stripBorder);
             MoveToEx(memDc, layout.tabRect.left, layout.tabRect.bottom - 1, nullptr);
             LineTo(memDc, layout.tabRect.left, layout.tabRect.top);
             LineTo(memDc, layout.tabRect.right - 1, layout.tabRect.top);
             LineTo(memDc, layout.tabRect.right - 1, layout.tabRect.bottom);
+            if (prevColor != CLR_INVALID) SetDCPenColor(memDc, prevColor);
             SelectObject(memDc, prevPen);
-            DeleteObject(borderPen);
         } else {
-            HPEN sepPen = CreatePen(PS_SOLID, 1, pal.tabSep);
-            HGDIOBJ prevPen = SelectObject(memDc, sepPen);
-            MoveToEx(memDc, layout.tabRect.right, layout.tabRect.top + Scale(4), nullptr);
-            LineTo(memDc, layout.tabRect.right, layout.tabRect.bottom - Scale(5));
-            SelectObject(memDc, prevPen);
-            DeleteObject(sepPen);
+            DrawLineSolid(memDc, layout.tabRect.right, layout.tabRect.top + Scale(4),
+                          layout.tabRect.right, layout.tabRect.bottom - Scale(5), pal.tabSep);
         }
 
         if (item.pinned) {
@@ -762,9 +763,7 @@ void TabStrip::Paint(HDC hdc) {
 
             const bool isCloseHover = m_hover.zone == HitZone::CloseButton && m_hover.index == i;
             if (isCloseHover) {
-                HBRUSH closeBg = CreateSolidBrush(pal.closeHoverBg);
-                FillRect(memDc, &layout.closeRect, closeBg);
-                DeleteObject(closeBg);
+                FillSolidRect(memDc, layout.closeRect, pal.closeHoverBg);
             }
             RECT closeRc = layout.closeRect;
             SetTextColor(memDc, isCloseHover ? pal.closeIconHover : pal.closeIcon);
@@ -801,9 +800,7 @@ void TabStrip::Paint(HDC hdc) {
 
     // '+' New Tab button
     if (m_hover.zone == HitZone::NewTabButton) {
-        HBRUSH plusBg = CreateSolidBrush(pal.captionHoverBg);
-        FillRect(memDc, &m_newTabRect, plusBg);
-        DeleteObject(plusBg);
+        FillSolidRect(memDc, m_newTabRect, pal.captionHoverBg);
     }
     RECT plusRc = m_newTabRect;
     SetTextColor(memDc, pal.tabTextInactive);
@@ -812,9 +809,7 @@ void TabStrip::Paint(HDC hdc) {
     // 'v' Tab List overflow button
     if (m_hasOverflow) {
         if (m_hover.zone == HitZone::TabListButton) {
-            HBRUSH listBg = CreateSolidBrush(pal.captionHoverBg);
-            FillRect(memDc, &m_tabListBtnRect, listBg);
-            DeleteObject(listBg);
+            FillSolidRect(memDc, m_tabListBtnRect, pal.captionHoverBg);
         }
         if (m_iconFont) {
             SelectObject(memDc, m_iconFont.get());
@@ -832,9 +827,7 @@ void TabStrip::Paint(HDC hdc) {
     auto paintCapBtn = [&](HitZone zone, const RECT& r, bool isClose) {
         const bool hov = (m_hover.zone == zone) || (zone == HitZone::MaxButton && m_externalMaxHover);
         if (hov) {
-            HBRUSH br = CreateSolidBrush(isClose ? pal.captionCloseHoverBg : pal.captionHoverBg);
-            FillRect(memDc, &r, br);
-            DeleteObject(br);
+            FillSolidRect(memDc, r, isClose ? pal.captionCloseHoverBg : pal.captionHoverBg);
         }
         DrawCaptionGlyph(memDc, zone, r, (hov && isClose) ? RGB(255, 255, 255) : capGlyphColor);
     };
@@ -842,14 +835,11 @@ void TabStrip::Paint(HDC hdc) {
     paintCapBtn(HitZone::MaxButton, m_maxRect, false);
     paintCapBtn(HitZone::CloseWinButton, m_closeWinRect, true);
 
-    BitBlt(hdc, 0, 0, w, h, memDc, 0, 0, SRCCOPY);
+    m_backBuffer.End(hdc, 0, 0, w, h);
 
     if (oldFont) {
         SelectObject(memDc, oldFont);
     }
-    SelectObject(memDc, oldBmp);
-    DeleteObject(memBmp);
-    DeleteDC(memDc);
 }
 
 void TabStrip::UpdateFileDropTarget(POINT /*screenPt*/, int targetTabIndex) {
@@ -890,6 +880,7 @@ LRESULT TabStrip::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
         }
         KillTimer(m_hwnd, kDragSwitchTimerId);
         RevokeDragDrop(m_hwnd);
+        m_backBuffer.Reset();
         if (m_tooltipHwnd && IsWindow(m_tooltipHwnd)) {
             DestroyWindow(m_tooltipHwnd);
             m_tooltipHwnd = nullptr;
@@ -995,9 +986,16 @@ LRESULT TabStrip::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
 
         HitResult hit = HitTest(pt);
         if (hit.zone != m_hover.zone || hit.index != m_hover.index) {
+            const RECT oldRc = RectForHit(m_hover);
+            const RECT newRc = RectForHit(hit);
             m_hover = hit;
             UpdateTooltip(hit);
-            InvalidateRect(m_hwnd, nullptr, FALSE);
+            if (!IsRectEmpty(&oldRc)) {
+                InvalidateRect(m_hwnd, &oldRc, FALSE);
+            }
+            if (!IsRectEmpty(&newRc) && !EqualRect(&oldRc, &newRc)) {
+                InvalidateRect(m_hwnd, &newRc, FALSE);
+            }
         }
         return 0;
     }
@@ -1006,8 +1004,11 @@ LRESULT TabStrip::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
         m_trackingMouse = false;
         UpdateTooltip(HitResult{});
         if (m_hover.zone != HitZone::None) {
+            const RECT oldRc = RectForHit(m_hover);
             m_hover = {};
-            InvalidateRect(m_hwnd, nullptr, FALSE);
+            if (!IsRectEmpty(&oldRc)) {
+                InvalidateRect(m_hwnd, &oldRc, FALSE);
+            }
         }
         return 0;
 

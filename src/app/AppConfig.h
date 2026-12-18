@@ -1,7 +1,6 @@
 #pragma once
 
 #include "app/I18n.h"
-#include "ui/Theme.h"
 
 #include <filesystem>
 #include <string>
@@ -9,6 +8,11 @@
 #include <vector>
 
 namespace etab {
+
+#ifndef ETAB_VERSION_WSTR
+#define ETAB_VERSION_WSTR L"0.2.1"
+#endif
+inline constexpr const wchar_t* kAppVersion = ETAB_VERSION_WSTR;
 
 enum class BookmarkClipMode {
     Left,
@@ -24,7 +28,9 @@ enum class CloseLastTabBehavior {
 struct AppConfig {
     std::wstring default_path;
     bool show_status_bar = true;
-    int max_live_tabs = 16;
+    int max_live_tabs = 10;
+    int idle_tab_hibernate_seconds = 600;
+    int tray_hibernate_delay_seconds = 30;
     int closed_tab_history_limit = 32;
     int window_width = 1200;
     int window_height = 800;
@@ -42,7 +48,6 @@ struct AppConfig {
     bool intercept_win_e = false;
 
     // M5 extensions
-    ThemeMode theme_mode = ThemeMode::System;
     AppLanguage language = AppLanguage::Auto;
     bool show_nav_pane = true;
     bool show_preview_pane = false;
@@ -50,6 +55,8 @@ struct AppConfig {
     bool close_to_tray = false;
     CloseLastTabBehavior close_last_tab_behavior = CloseLastTabBehavior::Exit;
     bool start_with_windows = false;
+    bool activate_existing_tab_on_open = false;
+    bool auto_sync_active_workspace = false;
     std::vector<std::pair<std::wstring, std::wstring>> address_aliases;
 };
 

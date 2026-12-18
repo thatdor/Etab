@@ -16,6 +16,8 @@ constexpr wchar_t kQuickSearchClassName[] = L"EtabQuickSearchOverlay";
 constexpr UINT kMsgIconReady = WM_APP + 24;
 constexpr UINT kMsgDeepSearchReady = WM_APP + 25;
 constexpr UINT_PTR kDeepSearchDebounceTimerId = 501;
+constexpr UINT_PTR kReleaseMemoryTimerId = 602;
+constexpr UINT kReleaseMemoryDelayMs = 2000;
 
 constexpr int kPanelWidthDip = 360;
 constexpr int kDeepPanelWidthDip = 460;
@@ -103,9 +105,7 @@ void DrawHighlightedText(HDC hdc,
 
         if (highlighted) {
             RECT pillRc{curX, rc.top + 4, std::min<int>(rc.right, curX + segW), rc.bottom - 4};
-            HBRUSH hb = CreateSolidBrush(highlightBg);
-            FillRect(hdc, &pillRc, hb);
-            DeleteObject(hb);
+            FillSolidRect(hdc, pillRc, highlightBg);
             SetTextColor(hdc, highlightColor);
         } else {
             SetTextColor(hdc, normalColor);
@@ -132,7 +132,18 @@ void DrawHighlightedText(HDC hdc,
 
 QuickSearchOverlay::~QuickSearchOverlay() {
     CancelDeepSearch();
+    {
+        std::lock_guard<std::mutex> lock(m_deepMutex);
+        m_deepWorkerStop = true;
+        m_hasDeepJob = false;
+    }
+    m_deepCv.notify_all();
+    if (m_deepWorker.joinable()) {
+        m_deepWorker.join();
+    }
+    m_backBuffer.Reset();
     if (m_hwnd && IsWindow(m_hwnd)) {
+        KillTimer(m_hwnd, kReleaseMemoryTimerId);
         DestroyWindow(m_hwnd);
     }
     m_hwnd = nullptr;
@@ -224,19 +235,6 @@ void QuickSearchOverlay::RebuildFonts() {
     }
 }
 
-void QuickSearchOverlay::SetDarkMode(bool dark) {
-    if (m_darkMode != dark) {
-        m_darkMode = dark;
-        m_editBgBrush.reset(CreateSolidBrush(GetThemePalette(m_darkMode).popupInputBg));
-        if (m_editHwnd && IsWindow(m_editHwnd)) {
-            InvalidateRect(m_editHwnd, nullptr, TRUE);
-        }
-        if (m_hwnd && IsWindow(m_hwnd)) {
-            InvalidateRect(m_hwnd, nullptr, FALSE);
-        }
-    }
-}
-
 bool QuickSearchOverlay::Show(HWND ownerHwnd,
                               const RECT& viewBoundsScreen,
                               UINT dpi,
@@ -251,6 +249,9 @@ bool QuickSearchOverlay::Show(HWND ownerHwnd,
     }
 
     CancelDeepSearch();
+    if (m_hwnd && IsWindow(m_hwnd)) {
+        KillTimer(m_hwnd, kReleaseMemoryTimerId);
+    }
 
     m_ownerHwnd = ownerHwnd;
     m_dpi = dpi ? dpi : 96;
@@ -275,7 +276,7 @@ bool QuickSearchOverlay::Show(HWND ownerHwnd,
     const HINSTANCE hInst = GetModuleHandleW(nullptr);
     EnsureClassRegistered(hInst);
     if (!m_editBgBrush) {
-        m_editBgBrush.reset(CreateSolidBrush(GetThemePalette(m_darkMode).popupInputBg));
+        m_editBgBrush.reset(CreateSolidBrush(GetThemePalette().popupInputBg));
     }
     RebuildFonts();
 
@@ -360,6 +361,20 @@ void QuickSearchOverlay::AppendItems(std::vector<ViewItemEntry> extraItems) {
     }
 }
 
+void QuickSearchOverlay::ReleaseMemory() {
+    CancelDeepSearch();
+    m_deepSearchMode = false;
+    std::vector<ViewItemEntry>{}.swap(m_items);
+    std::vector<IndexedItemMeta>{}.swap(m_itemMeta);
+    std::vector<ViewItemEntry>{}.swap(m_deepItems);
+    std::vector<MatchEntry>{}.swap(m_matches);
+    {
+        std::lock_guard<std::mutex> lock(m_deepMutex);
+        std::vector<DeepSearchResult>{}.swap(m_readyDeepResults);
+    }
+    m_backBuffer.Reset();
+}
+
 void QuickSearchOverlay::Hide(bool restoreViewFocus) {
     const bool wasOpen = IsOpen();
     CancelDeepSearch();
@@ -370,6 +385,10 @@ void QuickSearchOverlay::Hide(bool restoreViewFocus) {
         ShowWindow(m_hwnd, SW_HIDE);
     }
     m_suppressDeactivate = false;
+    m_backBuffer.Reset();
+    if (m_hwnd && IsWindow(m_hwnd)) {
+        SetTimer(m_hwnd, kReleaseMemoryTimerId, kReleaseMemoryDelayMs, nullptr);
+    }
 
     if (wasOpen && m_callbacks.onDismissed) {
         auto cb = m_callbacks.onDismissed;
@@ -394,6 +413,9 @@ bool QuickSearchOverlay::IsOpen() const noexcept {
 }
 
 void QuickSearchOverlay::SetQueryForTest(const std::wstring& query) {
+    if (m_hwnd && IsWindow(m_hwnd)) {
+        KillTimer(m_hwnd, kReleaseMemoryTimerId);
+    }
     m_query = query;
     if (m_editHwnd && IsWindow(m_editHwnd)) {
         m_updatingEdit = true;
@@ -449,10 +471,12 @@ void QuickSearchOverlay::CancelDeepSearch() {
     if (m_hwnd && IsWindow(m_hwnd)) {
         KillTimer(m_hwnd, kDeepSearchDebounceTimerId);
     }
-    ++m_deepGeneration;
+    const uint64_t nextGen = ++m_deepGeneration;
+    m_activeDeepGen.store(nextGen, std::memory_order_release);
     m_deepCancel.store(true, std::memory_order_release);
-    if (m_deepThread.joinable()) {
-        m_deepThread.join();
+    {
+        std::lock_guard<std::mutex> lock(m_deepMutex);
+        m_hasDeepJob = false;
     }
     m_deepSearching = false;
     m_pendingDeepQuery.clear();
@@ -476,29 +500,51 @@ void QuickSearchOverlay::ScheduleDeepSearch(const std::wstring& deepQuery) {
     }
 }
 
-void QuickSearchOverlay::StartDeepSearchThread(uint64_t gen, std::wstring deepQuery) {
-    m_deepCancel.store(true, std::memory_order_release);
-    if (m_deepThread.joinable()) {
-        m_deepThread.join();
-    }
-    m_deepCancel.store(false, std::memory_order_release);
-    HWND targetHwnd = m_hwnd;
-    std::wstring scope = m_scopeFolderPath;
+void QuickSearchOverlay::DeepWorkerLoop() {
+    const HRESULT coHr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    for (;;) {
+        uint64_t gen = 0;
+        std::wstring deepQuery;
+        std::wstring scope;
+        HWND targetHwnd = nullptr;
+        {
+            std::unique_lock<std::mutex> lock(m_deepMutex);
+            m_deepCv.wait(lock, [this]() { return m_deepWorkerStop || m_hasDeepJob; });
+            if (m_deepWorkerStop) {
+                break;
+            }
+            m_hasDeepJob = false;
+            gen = m_jobGen;
+            deepQuery = std::move(m_jobQuery);
+            scope = std::move(m_jobScope);
+            targetHwnd = m_jobTargetHwnd;
+            if (gen == m_activeDeepGen.load(std::memory_order_acquire)) {
+                m_deepCancel.store(false, std::memory_order_release);
+            }
+        }
 
-    m_deepThread = std::thread([this, gen, deepQuery = std::move(deepQuery), scope = std::move(scope), targetHwnd]() {
+        if (gen != m_activeDeepGen.load(std::memory_order_acquire)) {
+            continue;
+        }
+
         std::vector<DeepSearchResult> results;
         bool usedEv = false;
         if (IsEverythingRunning()) {
             usedEv = QueryEverything(deepQuery, scope, 120, results, 450);
         }
-        if (!usedEv && !m_deepCancel.load(std::memory_order_acquire)) {
+        if (!usedEv && !m_deepCancel.load(std::memory_order_acquire) &&
+            gen == m_activeDeepGen.load(std::memory_order_acquire)) {
             results = RecursiveLocalSearch(scope, deepQuery, m_deepCancel, 120, 6);
         }
-        if (m_deepCancel.load(std::memory_order_acquire)) {
-            return;
+        if (m_deepCancel.load(std::memory_order_acquire) ||
+            gen != m_activeDeepGen.load(std::memory_order_acquire)) {
+            continue;
         }
         {
             std::lock_guard<std::mutex> lock(m_deepMutex);
+            if (m_deepWorkerStop || gen != m_activeDeepGen.load(std::memory_order_acquire)) {
+                continue;
+            }
             m_readyDeepGen = gen;
             m_readyUsedEverything = usedEv;
             m_readyDeepResults = std::move(results);
@@ -506,7 +552,28 @@ void QuickSearchOverlay::StartDeepSearchThread(uint64_t gen, std::wstring deepQu
         if (targetHwnd && IsWindow(targetHwnd)) {
             PostMessageW(targetHwnd, kMsgDeepSearchReady, static_cast<WPARAM>(gen), 0);
         }
-    });
+    }
+    if (SUCCEEDED(coHr)) {
+        CoUninitialize();
+    }
+}
+
+void QuickSearchOverlay::StartDeepSearchThread(uint64_t gen, std::wstring deepQuery) {
+    m_activeDeepGen.store(gen, std::memory_order_release);
+    m_deepCancel.store(true, std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> lock(m_deepMutex);
+        m_jobGen = gen;
+        m_jobQuery = std::move(deepQuery);
+        m_jobScope = m_scopeFolderPath;
+        m_jobTargetHwnd = m_hwnd;
+        m_hasDeepJob = true;
+        if (!m_deepWorkerStarted && !m_deepWorkerStop) {
+            m_deepWorkerStarted = true;
+            m_deepWorker = std::thread([this]() { DeepWorkerLoop(); });
+        }
+    }
+    m_deepCv.notify_one();
 }
 
 void QuickSearchOverlay::Refilter() {
@@ -679,16 +746,15 @@ void QuickSearchOverlay::Paint(HDC hdc) {
         return;
     }
 
-    const ThemePalette& pal = GetThemePalette(m_darkMode);
+    const ThemePalette& pal = GetThemePalette();
 
-    HDC memDc = CreateCompatibleDC(hdc);
-    HBITMAP memBmp = CreateCompatibleBitmap(hdc, w, h);
-    HGDIOBJ oldBmp = SelectObject(memDc, memBmp);
+    HDC memDc = m_backBuffer.Begin(hdc, w, h);
+    if (!memDc) {
+        return;
+    }
     HGDIOBJ oldFont = m_font ? SelectObject(memDc, m_font.get()) : nullptr;
 
-    HBRUSH bgBrush = CreateSolidBrush(pal.popupBg);
-    FillRect(memDc, &rc, bgBrush);
-    DeleteObject(bgBrush);
+    FillSolidRect(memDc, rc, pal.popupBg);
 
     SetBkMode(memDc, TRANSPARENT);
     const int inputH = Scale(kInputBarHeightDip);
@@ -696,9 +762,7 @@ void QuickSearchOverlay::Paint(HDC hdc) {
 
     // Input bar background
     RECT inputRc{1, inputTop, w - 1, h - 1};
-    HBRUSH inputBg = CreateSolidBrush(pal.popupInputBg);
-    FillRect(memDc, &inputRc, inputBg);
-    DeleteObject(inputBg);
+    FillSolidRect(memDc, inputRc, pal.popupInputBg);
 
     const int rowH = Scale(kRowHeightDip);
     const int topPad = Scale(kListPadDip);
@@ -740,18 +804,11 @@ void QuickSearchOverlay::Paint(HDC hdc) {
             const bool isSelected = (matchIdx == m_selectedIndex);
             const bool isHover = (static_cast<int>(matchIdx) == m_hoverRow);
             if (isSelected) {
-                HBRUSH selBr = CreateSolidBrush(pal.rowSelectBg);
-                FillRect(memDc, &rowRc, selBr);
-                DeleteObject(selBr);
-
+                FillSolidRect(memDc, rowRc, pal.rowSelectBg);
                 RECT accentRc{rowRc.left, rowRc.top + Scale(4), rowRc.left + Scale(3), rowRc.bottom - Scale(4)};
-                HBRUSH accBr = CreateSolidBrush(pal.accent);
-                FillRect(memDc, &accentRc, accBr);
-                DeleteObject(accBr);
+                FillSolidRect(memDc, accentRc, pal.accent);
             } else if (isHover) {
-                HBRUSH hovBr = CreateSolidBrush(pal.rowHoverBg);
-                FillRect(memDc, &rowRc, hovBr);
-                DeleteObject(hovBr);
+                FillSolidRect(memDc, rowRc, pal.rowHoverBg);
             }
 
             HICON icon = nullptr;
@@ -819,12 +876,7 @@ void QuickSearchOverlay::Paint(HDC hdc) {
 
     // Divider between list and input bar
     if (inputTop > 2) {
-        HPEN divPen = CreatePen(PS_SOLID, 1, pal.popupDivider);
-        HGDIOBJ prevPen = SelectObject(memDc, divPen);
-        MoveToEx(memDc, 1, inputTop - 1, nullptr);
-        LineTo(memDc, w - 1, inputTop - 1);
-        SelectObject(memDc, prevPen);
-        DeleteObject(divPen);
+        DrawLineSolid(memDc, 1, inputTop - 1, w - 1, inputTop - 1, pal.popupDivider);
     }
 
     // Search icon glyph on left of input bar
@@ -860,22 +912,13 @@ void QuickSearchOverlay::Paint(HDC hdc) {
         DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 
     // Outer 1px border
-    HPEN borderPen = CreatePen(PS_SOLID, 1, pal.popupBorder);
-    HGDIOBJ prevPen = SelectObject(memDc, borderPen);
-    HGDIOBJ prevBr = SelectObject(memDc, GetStockObject(NULL_BRUSH));
-    Rectangle(memDc, 0, 0, w, h);
-    SelectObject(memDc, prevBr);
-    SelectObject(memDc, prevPen);
-    DeleteObject(borderPen);
+    FrameSolidRect(memDc, {0, 0, w, h}, pal.popupBorder);
 
-    BitBlt(hdc, 0, 0, w, h, memDc, 0, 0, SRCCOPY);
+    m_backBuffer.End(hdc, 0, 0, w, h);
 
     if (oldFont) {
         SelectObject(memDc, oldFont);
     }
-    SelectObject(memDc, oldBmp);
-    DeleteObject(memBmp);
-    DeleteDC(memDc);
 }
 
 bool QuickSearchOverlay::HandleKeyMessage(const MSG& msg) {
@@ -946,7 +989,7 @@ LRESULT QuickSearchOverlay::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam
     }
 
     case WM_CTLCOLOREDIT: {
-        const ThemePalette& pal = GetThemePalette(m_darkMode);
+        const ThemePalette& pal = GetThemePalette();
         HDC hdcEdit = reinterpret_cast<HDC>(wParam);
         SetTextColor(hdcEdit, pal.textPrimary);
         SetBkColor(hdcEdit, pal.popupInputBg);
@@ -958,6 +1001,13 @@ LRESULT QuickSearchOverlay::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam
             KillTimer(m_hwnd, kDeepSearchDebounceTimerId);
             if (m_deepSearchMode && !m_pendingDeepQuery.empty()) {
                 StartDeepSearchThread(++m_deepGeneration, m_pendingDeepQuery);
+            }
+            return 0;
+        }
+        if (wParam == kReleaseMemoryTimerId) {
+            KillTimer(m_hwnd, kReleaseMemoryTimerId);
+            if (!IsOpen()) {
+                ReleaseMemory();
             }
             return 0;
         }

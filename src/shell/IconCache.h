@@ -25,6 +25,7 @@ public:
     IconCache& operator=(const IconCache&) = delete;
 
     void SetMaxEntries(size_t maxEntries);
+    void TrimToEntries(size_t targetEntries);
     size_t CacheSize() const;
 
     HICON GetFolderIcon();

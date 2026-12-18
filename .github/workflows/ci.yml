@@ -27,7 +27,7 @@ jobs:
         run: cmake -S . -B build/release -G Ninja -DCMAKE_BUILD_TYPE=Release
 
       - name: Build Etab & Test Suites
-        run: cmake --build build/release --target Etab etab_m1_test etab_m2_test etab_m3_test etab_m4_test etab_m5_test
+        run: cmake --build build/release --target Etab etab_m1_test etab_m2_test etab_m3_test etab_m4_test etab_m5_test etab_m6_test
 
       - name: Run Integration Tests
         continue-on-error: ${{ startsWith(github.ref, 'refs/tags/') }}
@@ -37,6 +37,7 @@ jobs:
           .\build\release\etab_m3_test.exe
           .\build\release\etab_m4_test.exe
           .\build\release\etab_m5_test.exe
+          .\build\release\etab_m6_test.exe
 
       - name: Package Portable Release Zip
         id: package

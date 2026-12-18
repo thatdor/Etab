@@ -1,7 +1,5 @@
 #include "ui/Theme.h"
 
-#include <dwmapi.h>
-
 namespace etab {
 namespace {
 
@@ -57,140 +55,73 @@ const ThemePalette kLightPalette{
     .splitterHoverBg = RGB(0, 103, 192),
 };
 
-const ThemePalette kDarkPalette{
-    // TabStrip
-    .stripBgActive = RGB(32, 33, 36),
-    .stripBgInactive = RGB(41, 42, 45),
-    .stripBorder = RGB(58, 60, 64),
-    .tabActiveBg = RGB(50, 52, 56),
-    .tabHoverBg = RGB(44, 46, 50),
-    .tabTextActive = RGB(240, 242, 245),
-    .tabTextInactive = RGB(178, 182, 190),
-    .tabSep = RGB(74, 77, 82),
-    .closeHoverBg = RGB(75, 78, 84),
-    .closeIcon = RGB(170, 174, 182),
-    .closeIconHover = RGB(245, 245, 245),
-    .captionGlyph = RGB(230, 232, 236),
-    .captionGlyphInactive = RGB(140, 144, 152),
-    .captionHoverBg = RGB(62, 65, 70),
-    .captionCloseHoverBg = RGB(232, 17, 35),
-    .dropTargetHighlight = RGB(96, 165, 250),
-
-    // NavBar / BookmarkBar
-    .barBg = RGB(40, 42, 46),
-    .barDivider = RGB(62, 65, 70),
-    .iconEnabled = RGB(224, 226, 230),
-    .iconDisabled = RGB(102, 106, 114),
-    .btnHoverBg = RGB(62, 65, 72),
-    .addrBg = RGB(30, 32, 35),
-    .addrEditBg = RGB(28, 30, 33),
-    .addrBorder = RGB(70, 73, 79),
-    .addrFocusBorder = RGB(96, 165, 250),
-    .textPrimary = RGB(238, 240, 244),
-    .textSecondary = RGB(156, 163, 175),
-    .accent = RGB(96, 165, 250),
-    .accentFill = RGB(42, 64, 92),
-    .starActive = RGB(250, 185, 65),
-
-    // Popup / Overlay
-    .popupBg = RGB(36, 38, 42),
-    .popupInputBg = RGB(28, 30, 34),
-    .popupBorder = RGB(72, 76, 84),
-    .popupDivider = RGB(60, 64, 70),
-    .rowSelectBg = RGB(48, 72, 104),
-    .rowHoverBg = RGB(52, 55, 62),
-    .matchHighlightText = RGB(147, 197, 253),
-    .matchHighlightBg = RGB(38, 78, 128),
-
-    // Dual-pane splitter / header
-    .paneHeaderBg = RGB(33, 35, 38),
-    .paneHeaderActiveBg = RGB(46, 48, 53),
-    .splitterBg = RGB(58, 61, 66),
-    .splitterHoverBg = RGB(96, 165, 250),
-};
-
 }  // namespace
 
-bool IsSystemDarkMode() {
-    HKEY hKey = nullptr;
-    if (RegOpenKeyExW(
-            HKEY_CURRENT_USER,
-            L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
-            0,
-            KEY_QUERY_VALUE,
-            &hKey) != ERROR_SUCCESS) {
-        return false;
-    }
-    DWORD val = 1;
-    DWORD size = sizeof(val);
-    DWORD type = 0;
-    const LONG rc = RegQueryValueExW(
-        hKey,
-        L"AppsUseLightTheme",
-        nullptr,
-        &type,
-        reinterpret_cast<BYTE*>(&val),
-        &size);
-    RegCloseKey(hKey);
-    if (rc != ERROR_SUCCESS || type != REG_DWORD) {
-        return false;
-    }
-    return val == 0;
+const ThemePalette& GetThemePalette() noexcept {
+    return kLightPalette;
 }
 
-bool ResolveDarkMode(ThemeMode mode) {
-    switch (mode) {
-    case ThemeMode::Dark:
-        return true;
-    case ThemeMode::Light:
-        return false;
-    case ThemeMode::System:
-    default:
-        return IsSystemDarkMode();
-    }
+GdiBackBuffer::~GdiBackBuffer() {
+    Reset();
 }
 
-const ThemePalette& GetThemePalette(bool dark) noexcept {
-    return dark ? kDarkPalette : kLightPalette;
+HDC GdiBackBuffer::Begin(HDC targetDc, int width, int height) noexcept {
+    if (!targetDc || width <= 0 || height <= 0) {
+        return nullptr;
+    }
+    if (!m_dc) {
+        m_dc = CreateCompatibleDC(targetDc);
+        if (!m_dc) {
+            return nullptr;
+        }
+    }
+    if (!m_bmp || m_width != width || m_height != height) {
+        if (m_bmp) {
+            if (m_oldBmp) {
+                SelectObject(m_dc, m_oldBmp);
+                m_oldBmp = nullptr;
+            }
+            DeleteObject(m_bmp);
+            m_bmp = nullptr;
+        }
+        m_bmp = CreateCompatibleBitmap(targetDc, width, height);
+        if (!m_bmp) {
+            m_width = 0;
+            m_height = 0;
+            return nullptr;
+        }
+        m_oldBmp = SelectObject(m_dc, m_bmp);
+        m_width = width;
+        m_height = height;
+    }
+    return m_dc;
 }
 
-void ApplyAppDarkMode(bool dark) {
-    HMODULE hUxTheme = GetModuleHandleW(L"uxtheme.dll");
-    if (!hUxTheme) {
-        hUxTheme = LoadLibraryW(L"uxtheme.dll");
-    }
-    if (!hUxTheme) {
+void GdiBackBuffer::End(HDC targetDc, int x, int y, int width, int height, int srcX, int srcY) noexcept {
+    if (!targetDc || !m_dc || !m_bmp || width <= 0 || height <= 0) {
         return;
     }
-
-    using SetPreferredAppModeFn = int(WINAPI*)(int appMode);
-    using FlushMenuThemesFn = void(WINAPI*)();
-
-    // Ordinal 135: SetPreferredAppMode (2 = ForceDark, 3 = ForceLight)
-    // Ordinal 136: FlushMenuThemes
-    auto setMode = reinterpret_cast<SetPreferredAppModeFn>(
-        GetProcAddress(hUxTheme, MAKEINTRESOURCEA(135)));
-    if (setMode) {
-        setMode(dark ? 2 : 3);
-    }
-    auto flushMenus = reinterpret_cast<FlushMenuThemesFn>(
-        GetProcAddress(hUxTheme, MAKEINTRESOURCEA(136)));
-    if (flushMenus) {
-        flushMenus();
-    }
+    BitBlt(targetDc, x, y, width, height, m_dc, srcX, srcY, SRCCOPY);
 }
 
-void ApplyWindowDarkMode(HWND hwnd, bool dark) {
-    if (!hwnd || !IsWindow(hwnd)) {
-        return;
+void GdiBackBuffer::Reset() noexcept {
+    if (m_dc) {
+        if (m_oldBmp) {
+            SelectObject(m_dc, m_oldBmp);
+            m_oldBmp = nullptr;
+        }
+        if (m_bmp) {
+            DeleteObject(m_bmp);
+            m_bmp = nullptr;
+        }
+        DeleteDC(m_dc);
+        m_dc = nullptr;
+    } else if (m_bmp) {
+        DeleteObject(m_bmp);
+        m_bmp = nullptr;
     }
-    BOOL val = dark ? TRUE : FALSE;
-    // DWMWA_USE_IMMERSIVE_DARK_MODE = 20 (Win10 2004+), fallback 19 (Win10 1809/1903)
-    constexpr DWORD kDwmwaImmersiveDarkMode = 20;
-    constexpr DWORD kDwmwaImmersiveDarkModeLegacy = 19;
-    if (FAILED(DwmSetWindowAttribute(hwnd, kDwmwaImmersiveDarkMode, &val, sizeof(val)))) {
-        DwmSetWindowAttribute(hwnd, kDwmwaImmersiveDarkModeLegacy, &val, sizeof(val));
-    }
+    m_width = 0;
+    m_height = 0;
 }
 
 }  // namespace etab

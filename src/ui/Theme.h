@@ -4,12 +4,6 @@
 
 namespace etab {
 
-enum class ThemeMode {
-    System,
-    Light,
-    Dark,
-};
-
 struct ThemePalette {
     // TabStrip
     COLORREF stripBgActive = 0;
@@ -62,10 +56,90 @@ struct ThemePalette {
     COLORREF splitterHoverBg = 0;
 };
 
-bool IsSystemDarkMode();
-bool ResolveDarkMode(ThemeMode mode);
-const ThemePalette& GetThemePalette(bool dark) noexcept;
-void ApplyAppDarkMode(bool dark);
-void ApplyWindowDarkMode(HWND hwnd, bool dark);
+const ThemePalette& GetThemePalette() noexcept;
+
+inline void FillSolidRect(HDC hdc, const RECT& rc, COLORREF color) noexcept {
+    if (!hdc || rc.right <= rc.left || rc.bottom <= rc.top) {
+        return;
+    }
+    const COLORREF prev = SetBkColor(hdc, color);
+    ExtTextOutW(hdc, 0, 0, ETO_OPAQUE, &rc, nullptr, 0, nullptr);
+    if (prev != CLR_INVALID) {
+        SetBkColor(hdc, prev);
+    }
+}
+
+inline void DrawRoundRectSolid(HDC hdc,
+                               const RECT& rc,
+                               int radius,
+                               COLORREF fill,
+                               COLORREF border) noexcept {
+    if (!hdc || rc.right <= rc.left || rc.bottom <= rc.top) {
+        return;
+    }
+    HGDIOBJ oldBrush = SelectObject(hdc, GetStockObject(DC_BRUSH));
+    HGDIOBJ oldPen = SelectObject(hdc, GetStockObject(DC_PEN));
+    const COLORREF prevBrush = SetDCBrushColor(hdc, fill);
+    const COLORREF prevPen = SetDCPenColor(hdc, border);
+    RoundRect(hdc, rc.left, rc.top, rc.right, rc.bottom, radius, radius);
+    if (prevBrush != CLR_INVALID) {
+        SetDCBrushColor(hdc, prevBrush);
+    }
+    if (prevPen != CLR_INVALID) {
+        SetDCPenColor(hdc, prevPen);
+    }
+    SelectObject(hdc, oldPen);
+    SelectObject(hdc, oldBrush);
+}
+
+inline void DrawLineSolid(HDC hdc, int x1, int y1, int x2, int y2, COLORREF color) noexcept {
+    if (!hdc) {
+        return;
+    }
+    HGDIOBJ oldPen = SelectObject(hdc, GetStockObject(DC_PEN));
+    const COLORREF prevPen = SetDCPenColor(hdc, color);
+    MoveToEx(hdc, x1, y1, nullptr);
+    LineTo(hdc, x2, y2);
+    if (prevPen != CLR_INVALID) {
+        SetDCPenColor(hdc, prevPen);
+    }
+    SelectObject(hdc, oldPen);
+}
+
+inline void FrameSolidRect(HDC hdc, const RECT& rc, COLORREF color) noexcept {
+    if (!hdc || rc.right <= rc.left || rc.bottom <= rc.top) {
+        return;
+    }
+    HGDIOBJ oldBrush = SelectObject(hdc, GetStockObject(NULL_BRUSH));
+    HGDIOBJ oldPen = SelectObject(hdc, GetStockObject(DC_PEN));
+    const COLORREF prevPen = SetDCPenColor(hdc, color);
+    Rectangle(hdc, rc.left, rc.top, rc.right, rc.bottom);
+    if (prevPen != CLR_INVALID) {
+        SetDCPenColor(hdc, prevPen);
+    }
+    SelectObject(hdc, oldPen);
+    SelectObject(hdc, oldBrush);
+}
+
+class GdiBackBuffer {
+public:
+    GdiBackBuffer() = default;
+    ~GdiBackBuffer();
+
+    GdiBackBuffer(const GdiBackBuffer&) = delete;
+    GdiBackBuffer& operator=(const GdiBackBuffer&) = delete;
+
+    HDC Begin(HDC targetDc, int width, int height) noexcept;
+    void End(HDC targetDc, int x, int y, int width, int height, int srcX = 0, int srcY = 0) noexcept;
+    void Reset() noexcept;
+    bool HasBuffer() const noexcept { return m_bmp != nullptr; }
+
+private:
+    HDC m_dc = nullptr;
+    HBITMAP m_bmp = nullptr;
+    HGDIOBJ m_oldBmp = nullptr;
+    int m_width = 0;
+    int m_height = 0;
+};
 
 }  // namespace etab

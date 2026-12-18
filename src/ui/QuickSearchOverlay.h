@@ -4,11 +4,13 @@
 #include "search/PinyinIndex.h"
 #include "shell/IconCache.h"
 #include "shell/TabSession.h"
+#include "ui/Theme.h"
 
 #include <windows.h>
 #include <wil/resource.h>
 
 #include <atomic>
+#include <condition_variable>
 #include <functional>
 #include <mutex>
 #include <string>
@@ -47,8 +49,9 @@ public:
               std::wstring scopeFolderPath = {});
     void AppendItems(std::vector<ViewItemEntry> extraItems);
     void Hide(bool restoreViewFocus = false);
+    void ReleaseMemory();
+    void ReleaseBackBuffer() noexcept { m_backBuffer.Reset(); }
     void Reposition(const RECT& viewBoundsScreen, UINT dpi);
-    void SetDarkMode(bool dark);
 
     bool IsOpen() const noexcept;
     HWND Hwnd() const noexcept { return m_hwnd; }
@@ -87,6 +90,7 @@ private:
     void ScheduleDeepSearch(const std::wstring& deepQuery);
     void CancelDeepSearch();
     void StartDeepSearchThread(uint64_t gen, std::wstring deepQuery);
+    void DeepWorkerLoop();
     void UpdateWindowGeometry();
     void Paint(HDC hdc);
     int HitTestRow(POINT clientPt) const noexcept;
@@ -102,7 +106,6 @@ private:
     HWND m_hwnd = nullptr;
     HWND m_editHwnd = nullptr;
     UINT m_dpi = 96;
-    bool m_darkMode = false;
     RECT m_viewBoundsScreen{};
     IconCache* m_iconCache = nullptr;
     std::wstring m_scopeFolderPath;
@@ -127,9 +130,18 @@ private:
     bool m_deepUsedEverything = false;
     std::wstring m_pendingDeepQuery;
     uint64_t m_deepGeneration = 0;
+    std::atomic<uint64_t> m_activeDeepGen{0};
     std::atomic<bool> m_deepCancel{false};
-    std::thread m_deepThread;
     std::mutex m_deepMutex;
+    std::condition_variable m_deepCv;
+    std::thread m_deepWorker;
+    bool m_deepWorkerStarted = false;
+    bool m_deepWorkerStop = false;
+    bool m_hasDeepJob = false;
+    uint64_t m_jobGen = 0;
+    std::wstring m_jobQuery;
+    std::wstring m_jobScope;
+    HWND m_jobTargetHwnd = nullptr;
     uint64_t m_readyDeepGen = 0;
     bool m_readyUsedEverything = false;
     std::vector<DeepSearchResult> m_readyDeepResults;
@@ -138,6 +150,7 @@ private:
     bool m_suppressDeactivate = false;
     bool m_updatingEdit = false;
     bool m_trackingMouse = false;
+    GdiBackBuffer m_backBuffer;
     QuickSearchCallbacks m_callbacks;
 };
 

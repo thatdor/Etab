@@ -137,7 +137,7 @@ LRESULT CALLBACK NavBar::EditSubclassProc(
 bool NavBar::Create(HWND parentHwnd, UINT dpi, NavBarCallbacks callbacks) {
     m_dpi = dpi ? dpi : 96;
     m_callbacks = std::move(callbacks);
-    m_editBrush.reset(CreateSolidBrush(GetThemePalette(m_darkMode).addrEditBg));
+    m_editBrush.reset(CreateSolidBrush(GetThemePalette().addrEditBg));
 
     const HINSTANCE hInst = GetModuleHandleW(nullptr);
     EnsureClassRegistered(hInst);
@@ -252,19 +252,6 @@ void NavBar::SetDpi(UINT dpi) {
     LayoutControls();
     if (m_hwnd) {
         InvalidateRect(m_hwnd, nullptr, FALSE);
-    }
-}
-
-void NavBar::SetDarkMode(bool dark) {
-    if (m_darkMode != dark) {
-        m_darkMode = dark;
-        m_editBrush.reset(CreateSolidBrush(GetThemePalette(m_darkMode).addrEditBg));
-        if (m_editHwnd && IsWindow(m_editHwnd)) {
-            InvalidateRect(m_editHwnd, nullptr, TRUE);
-        }
-        if (m_hwnd && IsWindow(m_hwnd)) {
-            InvalidateRect(m_hwnd, nullptr, FALSE);
-        }
     }
 }
 
@@ -863,23 +850,16 @@ void NavBar::Paint(HDC hdc) {
         return;
     }
 
-    const ThemePalette& pal = GetThemePalette(m_darkMode);
+    const ThemePalette& pal = GetThemePalette();
 
-    HDC memDc = CreateCompatibleDC(hdc);
-    HBITMAP memBmp = CreateCompatibleBitmap(hdc, w, h);
-    HGDIOBJ oldBmp = SelectObject(memDc, memBmp);
+    HDC memDc = m_backBuffer.Begin(hdc, w, h);
+    if (!memDc) {
+        return;
+    }
     HGDIOBJ oldFont = m_font ? SelectObject(memDc, m_font.get()) : nullptr;
 
-    HBRUSH bgBrush = CreateSolidBrush(pal.barBg);
-    FillRect(memDc, &rc, bgBrush);
-    DeleteObject(bgBrush);
-
-    HPEN divPen = CreatePen(PS_SOLID, 1, pal.barDivider);
-    HGDIOBJ oldPen = SelectObject(memDc, divPen);
-    MoveToEx(memDc, 0, h - 1, nullptr);
-    LineTo(memDc, w, h - 1);
-    SelectObject(memDc, oldPen);
-    DeleteObject(divPen);
+    FillSolidRect(memDc, rc, pal.barBg);
+    DrawLineSolid(memDc, 0, h - 1, w, h - 1, pal.barDivider);
 
     SetBkMode(memDc, TRANSPARENT);
     const COLORREF kEnabledIconColor = pal.iconEnabled;
@@ -890,9 +870,7 @@ void NavBar::Paint(HDC hdc) {
         RECT br = m_buttonRects[idx];
         const bool enabled = IsButtonEnabled(id);
         if (enabled && m_hoverButton == static_cast<int>(id)) {
-            HBRUSH hoverBrush = CreateSolidBrush(pal.btnHoverBg);
-            FillRect(memDc, &br, hoverBrush);
-            DeleteObject(hoverBrush);
+            FillSolidRect(memDc, br, pal.btnHoverBg);
         }
         if (font) {
             SelectObject(memDc, font);
@@ -912,12 +890,7 @@ void NavBar::Paint(HDC hdc) {
 
     if (m_dividerX > 0) {
         const RECT& refRc = m_buttonRects[static_cast<size_t>(ButtonId::Refresh)];
-        HPEN sepPen = CreatePen(PS_SOLID, 1, pal.barDivider);
-        HGDIOBJ prevSepPen = SelectObject(memDc, sepPen);
-        MoveToEx(memDc, m_dividerX, refRc.top + Scale(4), nullptr);
-        LineTo(memDc, m_dividerX, refRc.bottom - Scale(4));
-        SelectObject(memDc, prevSepPen);
-        DeleteObject(sepPen);
+        DrawLineSolid(memDc, m_dividerX, refRc.top + Scale(4), m_dividerX, refRc.bottom - Scale(4), pal.barDivider);
     }
 
     drawIconButton(ButtonId::NewFolder, kGlyphNewFolder, mainIconFont, kEnabledIconColor);
@@ -928,23 +901,14 @@ void NavBar::Paint(HDC hdc) {
 
     const COLORREF boxFill = m_editMode ? pal.addrEditBg : pal.addrBg;
     const COLORREF boxBorder = m_editMode ? pal.addrFocusBorder : pal.addrBorder;
-    HBRUSH addrBrush = CreateSolidBrush(boxFill);
-    HPEN addrPen = CreatePen(PS_SOLID, 1, boxBorder);
-    HGDIOBJ prevBrush = SelectObject(memDc, addrBrush);
-    HGDIOBJ prevPen = SelectObject(memDc, addrPen);
-    Rectangle(memDc, m_addressBoxRect.left, m_addressBoxRect.top, m_addressBoxRect.right, m_addressBoxRect.bottom);
-    SelectObject(memDc, prevPen);
-    SelectObject(memDc, prevBrush);
-    DeleteObject(addrPen);
-    DeleteObject(addrBrush);
+    FillSolidRect(memDc, m_addressBoxRect, boxFill);
+    FrameSolidRect(memDc, m_addressBoxRect, boxBorder);
 
     // Breadcrumb segments when not editing
     if (!m_editMode) {
         if (m_hasOverflowSegments && !IsRectEmpty(&m_overflowSegRect)) {
             if (m_hoverOverflowSeg) {
-                HBRUSH segHover = CreateSolidBrush(pal.btnHoverBg);
-                FillRect(memDc, &m_overflowSegRect, segHover);
-                DeleteObject(segHover);
+                FillSolidRect(memDc, m_overflowSegRect, pal.btnHoverBg);
             }
             RECT ovRc = m_overflowSegRect;
             SetTextColor(memDc, pal.textSecondary);
@@ -954,9 +918,7 @@ void NavBar::Paint(HDC hdc) {
         for (size_t s = 0; s < m_seps.size(); ++s) {
             RECT sr = m_seps[s].rect;
             if (static_cast<int>(s) == m_hoverSep) {
-                HBRUSH sepHover = CreateSolidBrush(pal.btnHoverBg);
-                FillRect(memDc, &sr, sepHover);
-                DeleteObject(sepHover);
+                FillSolidRect(memDc, sr, pal.btnHoverBg);
             }
             SetTextColor(memDc, pal.textSecondary);
             DrawTextW(memDc, L"\u203A", 1, &sr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
@@ -966,9 +928,7 @@ void NavBar::Paint(HDC hdc) {
             const auto& seg = m_segments[i];
             if (IsRectEmpty(&seg.rect)) continue;
             if (static_cast<int>(i) == m_hoverSegment) {
-                HBRUSH segHover = CreateSolidBrush(pal.btnHoverBg);
-                FillRect(memDc, &seg.rect, segHover);
-                DeleteObject(segHover);
+                FillSolidRect(memDc, seg.rect, pal.btnHoverBg);
             }
             RECT tr = seg.rect;
             tr.left += Scale(4);
@@ -986,9 +946,7 @@ void NavBar::Paint(HDC hdc) {
     // Bookmark star inside right end of address box
     RECT starRc = m_buttonRects[static_cast<size_t>(ButtonId::Star)];
     if (m_hoverButton == static_cast<int>(ButtonId::Star)) {
-        HBRUSH starHover = CreateSolidBrush(pal.btnHoverBg);
-        FillRect(memDc, &starRc, starHover);
-        DeleteObject(starHover);
+        FillSolidRect(memDc, starRc, pal.btnHoverBg);
     }
     if (mainIconFont) {
         SelectObject(memDc, mainIconFont);
@@ -1006,40 +964,28 @@ void NavBar::Paint(HDC hdc) {
         const RECT& splitRc = m_buttonRects[static_cast<size_t>(ButtonId::SplitView)];
         const bool hov = (m_hoverButton == static_cast<int>(ButtonId::SplitView));
         if (m_splitViewActive) {
-            HBRUSH actBr = CreateSolidBrush(pal.accentFill);
-            FillRect(memDc, &splitRc, actBr);
-            DeleteObject(actBr);
+            FillSolidRect(memDc, splitRc, pal.accentFill);
         } else if (hov) {
-            HBRUSH hovBr = CreateSolidBrush(pal.btnHoverBg);
-            FillRect(memDc, &splitRc, hovBr);
-            DeleteObject(hovBr);
+            FillSolidRect(memDc, splitRc, pal.btnHoverBg);
         }
         const int cx = (splitRc.left + splitRc.right) / 2;
         const int cy = (splitRc.top + splitRc.bottom) / 2;
         const int hw = Scale(7);
         const int hh = Scale(5);
-        HPEN spPen = CreatePen(PS_SOLID, std::max(1, Scale(1)), m_splitViewActive ? pal.accent : kEnabledIconColor);
-        HGDIOBJ spOldPen = SelectObject(memDc, spPen);
-        HGDIOBJ spOldBr = SelectObject(memDc, GetStockObject(NULL_BRUSH));
-        Rectangle(memDc, cx - hw, cy - hh, cx + hw + 1, cy + hh + 1);
-        MoveToEx(memDc, cx, cy - hh, nullptr);
-        LineTo(memDc, cx, cy + hh + 1);
-        SelectObject(memDc, spOldBr);
-        SelectObject(memDc, spOldPen);
-        DeleteObject(spPen);
+        const RECT iconRc{cx - hw, cy - hh, cx + hw + 1, cy + hh + 1};
+        const COLORREF spColor = m_splitViewActive ? pal.accent : kEnabledIconColor;
+        FrameSolidRect(memDc, iconRc, spColor);
+        DrawLineSolid(memDc, cx, cy - hh, cx, cy + hh + 1, spColor);
     }
 
     // Settings menu button
     drawIconButton(ButtonId::Menu, kGlyphMore, mainIconFont, kEnabledIconColor);
 
-    BitBlt(hdc, 0, 0, w, h, memDc, 0, 0, SRCCOPY);
+    m_backBuffer.End(hdc, 0, 0, w, h);
 
     if (oldFont) {
         SelectObject(memDc, oldFont);
     }
-    SelectObject(memDc, oldBmp);
-    DeleteObject(memBmp);
-    DeleteDC(memDc);
 }
 
 LRESULT NavBar::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
@@ -1047,8 +993,12 @@ LRESULT NavBar::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
     case WM_ERASEBKGND:
         return 1;
 
+    case WM_DESTROY:
+        m_backBuffer.Reset();
+        return 0;
+
     case WM_CTLCOLOREDIT: {
-        const ThemePalette& pal = GetThemePalette(m_darkMode);
+        const ThemePalette& pal = GetThemePalette();
         HDC editDc = reinterpret_cast<HDC>(wParam);
         SetTextColor(editDc, pal.textPrimary);
         SetBkColor(editDc, pal.addrEditBg);
@@ -1078,11 +1028,40 @@ LRESULT NavBar::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
         UpdateTooltip(hitBtn);
         if (hitBtn != m_hoverButton || hitSeg != m_hoverSegment ||
             hitSep != m_hoverSep || hitOv != m_hoverOverflowSeg) {
+            auto invIf = [this](const RECT& r) {
+                if (!IsRectEmpty(&r)) InvalidateRect(m_hwnd, &r, FALSE);
+            };
+            if (hitBtn != m_hoverButton) {
+                if (m_hoverButton >= 0 && m_hoverButton < static_cast<int>(m_buttonRects.size())) {
+                    invIf(m_buttonRects[static_cast<size_t>(m_hoverButton)]);
+                }
+                if (hitBtn >= 0 && hitBtn < static_cast<int>(m_buttonRects.size())) {
+                    invIf(m_buttonRects[static_cast<size_t>(hitBtn)]);
+                }
+            }
+            if (hitSeg != m_hoverSegment) {
+                if (m_hoverSegment >= 0 && static_cast<size_t>(m_hoverSegment) < m_segments.size()) {
+                    invIf(m_segments[static_cast<size_t>(m_hoverSegment)].rect);
+                }
+                if (hitSeg >= 0 && static_cast<size_t>(hitSeg) < m_segments.size()) {
+                    invIf(m_segments[static_cast<size_t>(hitSeg)].rect);
+                }
+            }
+            if (hitSep != m_hoverSep) {
+                if (m_hoverSep >= 0 && static_cast<size_t>(m_hoverSep) < m_seps.size()) {
+                    invIf(m_seps[static_cast<size_t>(m_hoverSep)].rect);
+                }
+                if (hitSep >= 0 && static_cast<size_t>(hitSep) < m_seps.size()) {
+                    invIf(m_seps[static_cast<size_t>(hitSep)].rect);
+                }
+            }
+            if (hitOv != m_hoverOverflowSeg) {
+                invIf(m_overflowSegRect);
+            }
             m_hoverButton = hitBtn;
             m_hoverSegment = hitSeg;
             m_hoverSep = hitSep;
             m_hoverOverflowSeg = hitOv;
-            InvalidateRect(m_hwnd, nullptr, FALSE);
         }
         return 0;
     }
@@ -1091,11 +1070,25 @@ LRESULT NavBar::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
         m_trackingMouse = false;
         UpdateTooltip(-1);
         if (m_hoverButton != -1 || m_hoverSegment != -1 || m_hoverSep != -1 || m_hoverOverflowSeg) {
+            auto invIf = [this](const RECT& r) {
+                if (!IsRectEmpty(&r)) InvalidateRect(m_hwnd, &r, FALSE);
+            };
+            if (m_hoverButton >= 0 && m_hoverButton < static_cast<int>(m_buttonRects.size())) {
+                invIf(m_buttonRects[static_cast<size_t>(m_hoverButton)]);
+            }
+            if (m_hoverSegment >= 0 && static_cast<size_t>(m_hoverSegment) < m_segments.size()) {
+                invIf(m_segments[static_cast<size_t>(m_hoverSegment)].rect);
+            }
+            if (m_hoverSep >= 0 && static_cast<size_t>(m_hoverSep) < m_seps.size()) {
+                invIf(m_seps[static_cast<size_t>(m_hoverSep)].rect);
+            }
+            if (m_hoverOverflowSeg) {
+                invIf(m_overflowSegRect);
+            }
             m_hoverButton = -1;
             m_hoverSegment = -1;
             m_hoverSep = -1;
             m_hoverOverflowSeg = false;
-            InvalidateRect(m_hwnd, nullptr, FALSE);
         }
         return 0;
 

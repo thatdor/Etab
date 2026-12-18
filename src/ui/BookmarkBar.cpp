@@ -411,15 +411,6 @@ void BookmarkBar::SetDpi(UINT dpi) {
     }
 }
 
-void BookmarkBar::SetDarkMode(bool dark) {
-    if (m_darkMode != dark) {
-        m_darkMode = dark;
-        if (m_hwnd && IsWindow(m_hwnd)) {
-            InvalidateRect(m_hwnd, nullptr, FALSE);
-        }
-    }
-}
-
 void BookmarkBar::SetMaxButtonWidthDip(int dip) {
     m_maxButtonWidthDip = std::clamp(dip, 40, 400);
     RecomputeLayouts();
@@ -541,6 +532,20 @@ BookmarkBar::HitResult BookmarkBar::HitTest(POINT pt) const noexcept {
     return {HitKind::None, 0};
 }
 
+RECT BookmarkBar::RectForHit(const HitResult& hit) const noexcept {
+    if (hit.kind == HitKind::Overflow) {
+        return m_overflowRect;
+    }
+    if (hit.kind == HitKind::Item) {
+        for (const auto& lay : m_layouts) {
+            if (lay.rootIndex == hit.rootIndex) {
+                return lay.rect;
+            }
+        }
+    }
+    return {};
+}
+
 void BookmarkBar::Paint(HDC hdc) {
     RECT rc{};
     GetClientRect(m_hwnd, &rc);
@@ -550,23 +555,16 @@ void BookmarkBar::Paint(HDC hdc) {
         return;
     }
 
-    const ThemePalette& pal = GetThemePalette(m_darkMode);
+    const ThemePalette& pal = GetThemePalette();
 
-    HDC memDc = CreateCompatibleDC(hdc);
-    HBITMAP memBmp = CreateCompatibleBitmap(hdc, w, h);
-    HGDIOBJ oldBmp = SelectObject(memDc, memBmp);
+    HDC memDc = m_backBuffer.Begin(hdc, w, h);
+    if (!memDc) {
+        return;
+    }
     HGDIOBJ oldFont = m_font ? SelectObject(memDc, m_font.get()) : nullptr;
 
-    HBRUSH bgBrush = CreateSolidBrush(pal.barBg);
-    FillRect(memDc, &rc, bgBrush);
-    DeleteObject(bgBrush);
-
-    HPEN divPen = CreatePen(PS_SOLID, 1, pal.barDivider);
-    HGDIOBJ oldPen = SelectObject(memDc, divPen);
-    MoveToEx(memDc, 0, h - 1, nullptr);
-    LineTo(memDc, w, h - 1);
-    SelectObject(memDc, oldPen);
-    DeleteObject(divPen);
+    FillSolidRect(memDc, rc, pal.barBg);
+    DrawLineSolid(memDc, 0, h - 1, w, h - 1, pal.barDivider);
 
     SetBkMode(memDc, TRANSPARENT);
     const int iconSize = Scale(kIconSizeDip);
@@ -581,22 +579,12 @@ void BookmarkBar::Paint(HDC hdc) {
             const bool dropFileTarget = m_dragOverActive && !m_dropTargetBookmarkId.empty() && m_dropTargetBookmarkId == node.id;
 
             if (dropFolderTarget || dropFileTarget) {
-                HBRUSH dropBr = CreateSolidBrush(pal.accentFill);
-                FillRect(memDc, &lay.rect, dropBr);
-                DeleteObject(dropBr);
+                FillSolidRect(memDc, lay.rect, pal.accentFill);
                 if (dropFileTarget) {
-                    HPEN dp = CreatePen(PS_SOLID, 1, pal.dropTargetHighlight);
-                    HGDIOBJ prevP = SelectObject(memDc, dp);
-                    HGDIOBJ prevB = SelectObject(memDc, GetStockObject(NULL_BRUSH));
-                    Rectangle(memDc, lay.rect.left, lay.rect.top, lay.rect.right, lay.rect.bottom);
-                    SelectObject(memDc, prevB);
-                    SelectObject(memDc, prevP);
-                    DeleteObject(dp);
+                    FrameSolidRect(memDc, lay.rect, pal.dropTargetHighlight);
                 }
             } else if (hovered) {
-                HBRUSH hovBr = CreateSolidBrush(pal.btnHoverBg);
-                FillRect(memDc, &lay.rect, hovBr);
-                DeleteObject(hovBr);
+                FillSolidRect(memDc, lay.rect, pal.btnHoverBg);
             }
 
             HICON icon = nullptr;
@@ -663,24 +651,22 @@ void BookmarkBar::Paint(HDC hdc) {
                     {cx + hw, cy - hh + 1},
                     {cx, cy + hh},
                 };
-                HBRUSH triBrush = CreateSolidBrush(pal.textSecondary);
-                HPEN triPen = CreatePen(PS_SOLID, 1, pal.textSecondary);
-                HGDIOBJ prevTriBr = SelectObject(memDc, triBrush);
-                HGDIOBJ prevTriPen = SelectObject(memDc, triPen);
+                HGDIOBJ prevTriBr = SelectObject(memDc, GetStockObject(DC_BRUSH));
+                HGDIOBJ prevTriPen = SelectObject(memDc, GetStockObject(DC_PEN));
+                const COLORREF prevBrCol = SetDCBrushColor(memDc, pal.textSecondary);
+                const COLORREF prevPenCol = SetDCPenColor(memDc, pal.textSecondary);
                 Polygon(memDc, tri, 3);
+                if (prevBrCol != CLR_INVALID) SetDCBrushColor(memDc, prevBrCol);
+                if (prevPenCol != CLR_INVALID) SetDCPenColor(memDc, prevPenCol);
                 SelectObject(memDc, prevTriPen);
                 SelectObject(memDc, prevTriBr);
-                DeleteObject(triPen);
-                DeleteObject(triBrush);
             }
         }
     }
 
     if (m_hasOverflow) {
         if (m_hover.kind == HitKind::Overflow) {
-            HBRUSH hovBr = CreateSolidBrush(pal.btnHoverBg);
-            FillRect(memDc, &m_overflowRect, hovBr);
-            DeleteObject(hovBr);
+            FillSolidRect(memDc, m_overflowRect, pal.btnHoverBg);
         }
         RECT orRc = m_overflowRect;
         SetTextColor(memDc, pal.textPrimary);
@@ -688,21 +674,15 @@ void BookmarkBar::Paint(HDC hdc) {
     }
 
     if (m_dragOverActive && m_dropInsertX >= 0) {
-        HPEN insPen = CreatePen(PS_SOLID, Scale(2), pal.dropTargetHighlight);
-        HGDIOBJ prevPen = SelectObject(memDc, insPen);
-        MoveToEx(memDc, m_dropInsertX, Scale(3), nullptr);
-        LineTo(memDc, m_dropInsertX, h - Scale(4));
-        SelectObject(memDc, prevPen);
-        DeleteObject(insPen);
+        const int lw = std::max(1, Scale(2));
+        RECT insRc{m_dropInsertX - lw / 2, Scale(3), m_dropInsertX - lw / 2 + lw, h - Scale(4)};
+        FillSolidRect(memDc, insRc, pal.dropTargetHighlight);
     }
 
-    BitBlt(hdc, 0, 0, w, h, memDc, 0, 0, SRCCOPY);
+    m_backBuffer.End(hdc, 0, 0, w, h);
     if (oldFont) {
         SelectObject(memDc, oldFont);
     }
-    SelectObject(memDc, oldBmp);
-    DeleteObject(memBmp);
-    DeleteDC(memDc);
 }
 
 void BookmarkBar::UpdateTooltip(const HitResult& hit) {
@@ -1198,6 +1178,7 @@ LRESULT BookmarkBar::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             m_dropTarget->Detach();
         }
         RevokeDragDrop(m_hwnd);
+        m_backBuffer.Reset();
         if (m_tooltipHwnd && IsWindow(m_tooltipHwnd)) {
             DestroyWindow(m_tooltipHwnd);
             m_tooltipHwnd = nullptr;
@@ -1258,9 +1239,16 @@ LRESULT BookmarkBar::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
 
         HitResult hit = HitTest(pt);
         if (hit.kind != m_hover.kind || hit.rootIndex != m_hover.rootIndex) {
+            const RECT oldRc = RectForHit(m_hover);
+            const RECT newRc = RectForHit(hit);
             m_hover = hit;
             UpdateTooltip(hit);
-            InvalidateRect(m_hwnd, nullptr, FALSE);
+            if (!IsRectEmpty(&oldRc)) {
+                InvalidateRect(m_hwnd, &oldRc, FALSE);
+            }
+            if (!IsRectEmpty(&newRc) && !EqualRect(&oldRc, &newRc)) {
+                InvalidateRect(m_hwnd, &newRc, FALSE);
+            }
         }
         return 0;
     }
@@ -1268,9 +1256,12 @@ LRESULT BookmarkBar::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
     case WM_MOUSELEAVE:
         m_trackingMouse = false;
         if (m_hover.kind != HitKind::None) {
+            const RECT oldRc = RectForHit(m_hover);
             m_hover = {};
             UpdateTooltip(m_hover);
-            InvalidateRect(m_hwnd, nullptr, FALSE);
+            if (!IsRectEmpty(&oldRc)) {
+                InvalidateRect(m_hwnd, &oldRc, FALSE);
+            }
         }
         return 0;
 

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(Etab LANGUAGES CXX RC)
+project(Etab VERSION 0.2.1 LANGUAGES CXX RC)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -67,6 +67,7 @@ target_compile_definitions(etab_core PUBLIC
   NOMINMAX
   _WIN32_WINNT=0x0A00
   NTDDI_VERSION=0x0A000007
+  ETAB_VERSION_WSTR=L"${PROJECT_VERSION}"
 )
 
 if(MSVC)
@@ -134,3 +135,10 @@ add_executable(etab_m5_test
   resources/etab.rc
 )
 target_link_libraries(etab_m5_test PRIVATE etab_core)
+
+add_executable(etab_m6_test
+  tests/m6_perf_polish_test.cpp
+  resources/app.manifest
+  resources/etab.rc
+)
+target_link_libraries(etab_m6_test PRIVATE etab_core psapi)

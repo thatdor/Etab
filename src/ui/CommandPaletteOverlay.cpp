@@ -69,9 +69,7 @@ void DrawHighlightedTitle(HDC hdc,
 
         if (highlighted) {
             RECT pillRc{curX, rc.top + 2, std::min<int>(rc.right, curX + segW), rc.bottom - 2};
-            HBRUSH hb = CreateSolidBrush(highlightBg);
-            FillRect(hdc, &pillRc, hb);
-            DeleteObject(hb);
+            FillSolidRect(hdc, pillRc, highlightBg);
             SetTextColor(hdc, highlightColor);
         } else {
             SetTextColor(hdc, normalColor);
@@ -97,6 +95,7 @@ void DrawHighlightedTitle(HDC hdc,
 }  // namespace
 
 CommandPaletteOverlay::~CommandPaletteOverlay() {
+    m_backBuffer.Reset();
     if (m_hwnd && IsWindow(m_hwnd)) {
         DestroyWindow(m_hwnd);
     }
@@ -176,19 +175,6 @@ void CommandPaletteOverlay::RebuildFonts() {
     }
 }
 
-void CommandPaletteOverlay::SetDarkMode(bool dark) {
-    if (m_darkMode != dark) {
-        m_darkMode = dark;
-        m_editBgBrush.reset(CreateSolidBrush(GetThemePalette(m_darkMode).popupInputBg));
-        if (m_editHwnd && IsWindow(m_editHwnd)) {
-            InvalidateRect(m_editHwnd, nullptr, TRUE);
-        }
-        if (m_hwnd && IsWindow(m_hwnd)) {
-            InvalidateRect(m_hwnd, nullptr, FALSE);
-        }
-    }
-}
-
 bool CommandPaletteOverlay::Show(HWND ownerHwnd,
                                  const RECT& mainWindowScreenRect,
                                  UINT dpi,
@@ -227,7 +213,7 @@ bool CommandPaletteOverlay::Show(HWND ownerHwnd,
     const HINSTANCE hInst = GetModuleHandleW(nullptr);
     EnsureClassRegistered(hInst);
     if (!m_editBgBrush) {
-        m_editBgBrush.reset(CreateSolidBrush(GetThemePalette(m_darkMode).popupInputBg));
+        m_editBgBrush.reset(CreateSolidBrush(GetThemePalette().popupInputBg));
     }
     RebuildFonts();
 
@@ -301,6 +287,10 @@ void CommandPaletteOverlay::Hide(bool restoreFocus) {
         ShowWindow(m_hwnd, SW_HIDE);
     }
     m_suppressDeactivate = false;
+    std::vector<IndexedEntry>{}.swap(m_jumpEntries);
+    std::vector<IndexedEntry>{}.swap(m_cmdEntries);
+    std::vector<MatchEntry>{}.swap(m_matches);
+    m_backBuffer.Reset();
 
     if (wasOpen && m_onDismissed) {
         auto cb = m_onDismissed;
@@ -510,25 +500,22 @@ void CommandPaletteOverlay::Paint(HDC hdc) {
         return;
     }
 
-    const ThemePalette& pal = GetThemePalette(m_darkMode);
+    const ThemePalette& pal = GetThemePalette();
 
-    HDC memDc = CreateCompatibleDC(hdc);
-    HBITMAP memBmp = CreateCompatibleBitmap(hdc, w, h);
-    HGDIOBJ oldBmp = SelectObject(memDc, memBmp);
+    HDC memDc = m_backBuffer.Begin(hdc, w, h);
+    if (!memDc) {
+        return;
+    }
     HGDIOBJ oldFont = m_font ? SelectObject(memDc, m_font.get()) : nullptr;
 
-    HBRUSH bgBrush = CreateSolidBrush(pal.popupBg);
-    FillRect(memDc, &rc, bgBrush);
-    DeleteObject(bgBrush);
+    FillSolidRect(memDc, rc, pal.popupBg);
 
     SetBkMode(memDc, TRANSPARENT);
     const int inputH = Scale(kInputHeightDip);
 
     // Top input bar
     RECT inputRc{1, 1, w - 1, inputH};
-    HBRUSH inputBg = CreateSolidBrush(pal.popupInputBg);
-    FillRect(memDc, &inputRc, inputBg);
-    DeleteObject(inputBg);
+    FillSolidRect(memDc, inputRc, pal.popupInputBg);
 
     if (m_iconFont) SelectObject(memDc, m_iconFont.get());
     RECT iconRc{Scale(8), 1, Scale(30), inputH};
@@ -541,12 +528,7 @@ void CommandPaletteOverlay::Paint(HDC hdc) {
     SetTextColor(memDc, pal.textSecondary);
     DrawTextW(memDc, modeLabel, -1, &modeRc, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 
-    HPEN divPen = CreatePen(PS_SOLID, 1, pal.popupDivider);
-    HGDIOBJ prevPen = SelectObject(memDc, divPen);
-    MoveToEx(memDc, 1, inputH, nullptr);
-    LineTo(memDc, w - 1, inputH);
-    SelectObject(memDc, prevPen);
-    DeleteObject(divPen);
+    DrawLineSolid(memDc, 1, inputH, w - 1, inputH, pal.popupDivider);
 
     const int listTop = inputH + Scale(kListPadDip);
     const int rowH = Scale(kRowHeightDip);
@@ -574,18 +556,11 @@ void CommandPaletteOverlay::Paint(HDC hdc) {
             const bool isSelected = (matchIdx == m_selectedIndex);
             const bool isHover = (static_cast<int>(matchIdx) == m_hoverRow);
             if (isSelected) {
-                HBRUSH selBr = CreateSolidBrush(pal.rowSelectBg);
-                FillRect(memDc, &rowRc, selBr);
-                DeleteObject(selBr);
-
+                FillSolidRect(memDc, rowRc, pal.rowSelectBg);
                 RECT accRc{rowRc.left, rowRc.top + Scale(5), rowRc.left + Scale(3), rowRc.bottom - Scale(5)};
-                HBRUSH accBr = CreateSolidBrush(pal.accent);
-                FillRect(memDc, &accRc, accBr);
-                DeleteObject(accBr);
+                FillSolidRect(memDc, accRc, pal.accent);
             } else if (isHover) {
-                HBRUSH hovBr = CreateSolidBrush(pal.rowHoverBg);
-                FillRect(memDc, &rowRc, hovBr);
-                DeleteObject(hovBr);
+                FillSolidRect(memDc, rowRc, pal.rowHoverBg);
             }
 
             // Category badge on left
@@ -593,9 +568,7 @@ void CommandPaletteOverlay::Paint(HDC hdc) {
             if (!item.category.empty()) {
                 if (m_subFont) SelectObject(memDc, m_subFont.get());
                 RECT catRc{textLeft, rowRc.top + Scale(8), textLeft + Scale(58), rowRc.bottom - Scale(8)};
-                HBRUSH catBr = CreateSolidBrush(pal.addrBg);
-                FillRect(memDc, &catRc, catBr);
-                DeleteObject(catBr);
+                FillSolidRect(memDc, catRc, pal.addrBg);
                 SetTextColor(memDc, pal.accent);
                 DrawTextW(memDc, item.category.c_str(), static_cast<int>(item.category.size()), &catRc,
                           DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
@@ -610,9 +583,7 @@ void CommandPaletteOverlay::Paint(HDC hdc) {
                           DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
                 const int scW = (scCalc.right - scCalc.left) + Scale(12);
                 RECT scRc{textRight - scW, rowRc.top + Scale(8), textRight, rowRc.bottom - Scale(8)};
-                HBRUSH scBr = CreateSolidBrush(pal.addrBg);
-                FillRect(memDc, &scRc, scBr);
-                DeleteObject(scBr);
+                FillSolidRect(memDc, scRc, pal.addrBg);
                 SetTextColor(memDc, pal.textSecondary);
                 DrawTextW(memDc, item.shortcut.c_str(), static_cast<int>(item.shortcut.size()), &scRc,
                           DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
@@ -642,19 +613,10 @@ void CommandPaletteOverlay::Paint(HDC hdc) {
         }
     }
 
-    HPEN borderPen = CreatePen(PS_SOLID, 1, pal.popupBorder);
-    HGDIOBJ prevBr = SelectObject(memDc, GetStockObject(NULL_BRUSH));
-    prevPen = SelectObject(memDc, borderPen);
-    Rectangle(memDc, 0, 0, w, h);
-    SelectObject(memDc, prevPen);
-    SelectObject(memDc, prevBr);
-    DeleteObject(borderPen);
+    FrameSolidRect(memDc, {0, 0, w, h}, pal.popupBorder);
 
-    BitBlt(hdc, 0, 0, w, h, memDc, 0, 0, SRCCOPY);
+    m_backBuffer.End(hdc, 0, 0, w, h);
     if (oldFont) SelectObject(memDc, oldFont);
-    SelectObject(memDc, oldBmp);
-    DeleteObject(memBmp);
-    DeleteDC(memDc);
 }
 
 bool CommandPaletteOverlay::HandleKeyMessage(const MSG& msg) {
@@ -715,7 +677,7 @@ LRESULT CommandPaletteOverlay::HandleMessage(UINT msg, WPARAM wParam, LPARAM lPa
     }
 
     case WM_CTLCOLOREDIT: {
-        const ThemePalette& pal = GetThemePalette(m_darkMode);
+        const ThemePalette& pal = GetThemePalette();
         HDC hdcEdit = reinterpret_cast<HDC>(wParam);
         SetTextColor(hdcEdit, pal.textPrimary);
         SetBkColor(hdcEdit, pal.popupInputBg);

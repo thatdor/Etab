@@ -17,6 +17,7 @@
 #include "ui/NavBar.h"
 #include "ui/QuickSearchOverlay.h"
 #include "ui/TabStrip.h"
+#include "ui/Theme.h"
 
 #include <windows.h>
 #include <wil/resource.h>
@@ -52,6 +53,9 @@ public:
     bool SwitchToTab(size_t index);
     bool CloseTab(size_t index);
     bool ReopenClosedTab();
+    bool ReopenClosedTabAt(size_t indexFromBack);
+    std::optional<std::pair<int, size_t>> FindTabByPath(std::wstring_view path) const;
+    bool ActivateExistingTabForPath(std::wstring_view path);
 
     bool ReorderTab(size_t fromIndex, size_t toIndex);
     bool TogglePinTab(size_t index);
@@ -71,6 +75,10 @@ public:
     void SetActivePane(int paneIndex);
     size_t PaneTabCount(int paneIndex) const noexcept;
     TabSession* PaneActiveTab(int paneIndex) const noexcept;
+    bool TransferSelectedToOppositePane(bool move, bool silent = false);
+    bool SyncOppositePaneToActive();
+    bool SwapPanesFolders();
+    bool OpenSelectedOrCurrentInOppositePane();
 
     // Pane visibility toggles
     void ToggleBookmarkBar();
@@ -86,12 +94,18 @@ public:
     bool SwitchToWorkspace(const std::wstring& name);
     bool DeleteWorkspace(const std::wstring& name);
     const std::vector<WorkspaceProfile>& Workspaces() const noexcept { return m_workspaces; }
+    const std::wstring& ActiveWorkspaceName() const noexcept { return m_activeWorkspaceName; }
+
+    // Memory lifecycle & shell resilience
+    size_t HibernateIdleTabs(ULONGLONG idleThresholdMs);
+    size_t HibernateForTray();
+    size_t ValidateTabsAndRecoverInvalidPaths();
+    void RequestExitApplication();
 
     // Session & bookmarks
     bool RestoreSession();
     void SaveSessionNow();
     bool SaveBookmarksNow();
-    void ApplyThemeFromConfig();
 
     size_t TabCount() const noexcept { return ActivePane().tabs.size(); }
     std::optional<size_t> ActiveTabIndex() const noexcept { return ActivePane().activeIndex; }
@@ -158,6 +172,7 @@ public:
     static constexpr UINT WM_APP_TAB_ICON_READY = WM_APP + 17;
     static constexpr UINT WM_APP_QS_CHUNK = WM_APP + 18;
     static constexpr UINT WM_APP_OPEN_BG_ITEM = WM_APP + 19;
+    static constexpr UINT WM_APP_REDIRECT_NAV_TO_RIGHT = WM_APP + 20;
 
 private:
     struct PaneState {
@@ -178,15 +193,22 @@ private:
     struct QuickSearchSnapshotCache {
         std::wstring folderKey;
         FILETIME dirMtime{};
+        ULONGLONG cacheTick = 0;
         size_t itemCount = 0;
         std::vector<ViewItemEntry> items;
+    };
+
+    struct ClosedTabEntry {
+        UniquePidl pidl;
+        std::wstring title;
+        std::wstring path;
     };
 
     PaneState& ActivePane() noexcept { return m_panes[m_splitView ? m_activePane : 0]; }
     const PaneState& ActivePane() const noexcept { return m_panes[m_splitView ? m_activePane : 0]; }
 
     int Scale(int dip) const noexcept;
-    PaneVisibilityConfig CurrentPaneVisibility() const noexcept;
+    PaneVisibilityConfig CurrentPaneVisibility(int paneIndex = 0) const noexcept;
     void ApplyPaneVisibilityToAllTabs();
     void UpdateTrayPresence();
 
@@ -216,6 +238,7 @@ private:
     void SyncUiWithActiveTab();
     void RefreshTabStrip();
     void OnTabStateChanged(uint64_t tabId);
+    bool OnTabNavigationPending(uint64_t tabId, PCIDLIST_ABSOLUTE pidl);
     void ShowTabContextMenu(size_t index, POINT screenPt);
     void EnforceMaxLiveTabs();
     bool TryHandleAddressCommand(std::wstring_view input);
@@ -224,6 +247,9 @@ private:
     void InvalidateQuickSearchCache();
 
     void ScheduleSessionSave();
+    void SyncActiveWorkspaceIfNeeded(const SessionState& snapshot);
+    void ArmTrayHibernateTimer();
+    void TrimWorkingSet() noexcept;
     SessionState BuildSessionState() const;
     void ApplyWindowPlacement(const WindowPlacementState& wp);
     void UpdateWindowIcons();
@@ -241,7 +267,6 @@ private:
 
     HWND m_hwnd = nullptr;
     UINT m_dpi = 96;
-    bool m_darkMode = false;
     bool m_forceQuit = false;
     wil::unique_hicon m_appIconBig;
     wil::unique_hicon m_appIconSmall;
@@ -278,14 +303,18 @@ private:
     bool m_hoverSplitter = false;
     bool m_trackingMouse = false;
     bool m_trackingNcMouse = false;
+    ULONGLONG m_lastNavPaneInteractTick = 0;
+    UniquePidl m_pendingRightNavPidl;
 
     std::vector<WorkspaceProfile> m_workspaces;
-    std::deque<UniquePidl> m_closedTabs;
+    std::wstring m_activeWorkspaceName;
+    std::deque<ClosedTabEntry> m_closedTabs;
     std::deque<RecentLocation> m_recentLocations;
     std::deque<std::wstring> m_pendingBgFolders;
     std::deque<BgItemRequest> m_pendingBgItems;
     uint64_t m_nextTabId = 1;
     bool m_sessionDirty = false;
+    GdiBackBuffer m_backBuffer;
 
     std::thread m_sessionWorker;
     std::mutex m_sessionMutex;

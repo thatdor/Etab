@@ -24,7 +24,7 @@ if errorlevel 1 exit /b %errorlevel%
 set "PATH=$cmakeDir;$ninjaDir;%PATH%"
 cmake -S "$PSScriptRoot" -B "$buildDir" -G Ninja -DCMAKE_BUILD_TYPE=$Config
 if errorlevel 1 exit /b %errorlevel%
-cmake --build "$buildDir" --target Etab etab_m1_test etab_m2_test etab_m3_test etab_m4_test etab_m5_test
+cmake --build "$buildDir" --target Etab etab_m1_test etab_m2_test etab_m3_test etab_m4_test etab_m5_test etab_m6_test
 if errorlevel 1 exit /b %errorlevel%
 "@
 

@@ -12,12 +12,12 @@
 - **极低开销与单任务栏图标**
   - 顶部标签栏、导航栏、嵌套书签栏、命令面板与右下角快速过滤浮窗均采用纯 Win32 GDI 双缓冲按需重绘，**静止状态 GPU 占用 0%**。
   - 单进程 + 单顶层 `HWND` + `PerMonitorV2` DPI 自适应，支持 Windows 11 贴靠布局（Snap Layouts）；内置 LRU 后台标签休眠（`max_live_tabs`，可配置）、`IconCache` LRU 图标缓存与常驻后台防抖原子会话持久化（`session.json`）。
-- **深色模式与中英双语（i18n）**
-  - 内置浅色 / 深色 / 跟随系统（响应 `ImmersiveColorSet`）完整 `ThemePalette` 主题适配。
+- **原生浅色界面与中英双语（i18n）**
+  - 统一原生浅色 `ThemePalette` 视觉风格，与系统 `IExplorerBrowser` 视图浑然一体。
   - 支持自动跟随系统 / 简体中文 / English 界面切换。
 - **Chrome / Clover 体验与双栏分屏**
   - DWM 无边框融合标签栏（30 DIP 紧凑行高）：支持拖拽排序、溢出滚轮滑动与 `v` 标签下拉菜单、完整路径 Tooltip、左键切换、中键关闭、双击空白新建标签、标签复制（`Ctrl+Shift+K`）、自定义别名与标签色条、拖拽分离为独立窗口或合并到其他 Etab 窗口。
-  - **双栏分屏视图（`F3` / `F6`）**：单窗口内左右并排浏览两个独立标签组，支持拖拽分隔条调节比例及点击任意一侧立即激活。
+  - **双栏分屏视图（`F3` / `F6`）**：单窗口内左右并排浏览两个独立标签组，左右共用最左侧导航侧边栏，支持拖拽分隔条调节比例及点击任意一侧立即激活。
   - **跨标签与书签文件拖拽**：拖动文件悬停标签页 450ms 自动切换标签，直接松手拖入标签或书签目录执行原生 `IFileOperation` 移动/复制（同卷默认移动、跨卷默认复制，支持 `Ctrl`/`Shift` 修饰）。
   - **工作区（Workspaces）**：一键保存与切换多组标签页与分屏会话配置（`workspaces.json`）。
 - **Explorer 面包屑导航栏与命令扩展**
@@ -47,7 +47,9 @@
 | `Ctrl+Tab` / `Ctrl+Shift+Tab` | 向后 / 向前切换标签页 |
 | `Ctrl+1` ~ `Ctrl+8` / `Ctrl+9` | 切换到第 1~8 个 / 最后一个标签页 |
 | `F3` / `F6` | 开启或关闭双栏分屏视图 / 切换左右活动分屏 |
+| `Alt+Shift+C` / `M` / `S` / `X` / `O` | 双栏快捷操作：复制 / 移动选中项到对侧栏 / 同步目录 / 互换左右栏 / 在对侧栏打开 |
 | `Ctrl+P` / `Ctrl+Shift+P` | 打开全局快速跳转 / 命令面板 |
+| `Ctrl+Q` | 退出 Etab（即使开启关闭到托盘也会直接退出） |
 | `Ctrl+L` / `Alt+D` | 聚焦并全选地址栏 |
 | `Alt+←` / `Alt+→` / `Alt+↑` | 后退 / 前进 / 返回上一级 |
 | `Alt+P` / `Alt+Shift+P` / `Ctrl+Shift+E` | 切换预览窗格 / 详细信息窗格 / 左侧导航窗格 |
@@ -107,6 +109,7 @@ Etab.exe --new-instance           强制启动独立新窗口实例
 .\build\release\etab_m3_test.exe
 .\build\release\etab_m4_test.exe
 .\build\release\etab_m5_test.exe
+.\build\release\etab_m6_test.exe
 ```
 
 ---

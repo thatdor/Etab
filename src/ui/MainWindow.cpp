@@ -8,6 +8,7 @@
 #include "ui/SettingsDialog.h"
 #include "ui/Theme.h"
 
+#include <dbt.h>
 #include <dwmapi.h>
 #include <nlohmann/json.hpp>
 #include <shellapi.h>
@@ -15,6 +16,7 @@
 
 #include <algorithm>
 #include <cwctype>
+#include <filesystem>
 #include <functional>
 
 namespace etab {
@@ -22,7 +24,12 @@ namespace {
 
 constexpr wchar_t kMainWindowClassName[] = L"EtabMainWindow";
 constexpr UINT_PTR kSessionSaveTimerId = 1001;
+constexpr UINT_PTR kIdleHibernateTimerId = 1002;
+constexpr UINT_PTR kTrayHibernateTimerId = 1003;
 constexpr UINT kSessionSaveDebounceMs = 800;
+constexpr UINT kIdleHibernateCheckMs = 30000;
+constexpr ULONGLONG kQsCacheTtlMs = 60000;
+constexpr size_t kQsCacheMaxItems = 20000;
 constexpr int kPaneHeaderHeightDip = 24;
 constexpr int kSplitterWidthDip = 6;
 constexpr int kMinPaneWidthDip = 200;
@@ -123,6 +130,62 @@ bool CopyTextToClipboard(HWND owner, const std::wstring& text) {
     return ok;
 }
 
+std::wstring TryReadClipboardExistingPath(HWND owner) {
+    if (!OpenClipboard(owner)) {
+        return {};
+    }
+    std::wstring raw;
+    if (HANDLE hData = GetClipboardData(CF_UNICODETEXT)) {
+        if (const auto* text = static_cast<const wchar_t*>(GlobalLock(hData))) {
+            raw.assign(text, wcsnlen(text, 2048));
+            GlobalUnlock(hData);
+        }
+    }
+    CloseClipboard();
+
+    while (!raw.empty() && std::iswspace(raw.front())) raw.erase(raw.begin());
+    while (!raw.empty() && std::iswspace(raw.back())) raw.pop_back();
+    if (raw.size() >= 2 && raw.front() == L'"' && raw.back() == L'"') {
+        raw = raw.substr(1, raw.size() - 2);
+    }
+    if (raw.size() < 2 || raw.size() > 1024 ||
+        raw.find(L'\n') != std::wstring::npos || raw.find(L'\r') != std::wstring::npos) {
+        return {};
+    }
+    if (raw.find(L'%') != std::wstring::npos) {
+        wchar_t expanded[1024]{};
+        const DWORD n = ExpandEnvironmentStringsW(raw.c_str(), expanded, static_cast<DWORD>(std::size(expanded)));
+        if (n > 0 && n <= std::size(expanded)) {
+            raw.assign(expanded);
+        }
+    }
+    if (GetFileAttributesW(raw.c_str()) == INVALID_FILE_ATTRIBUTES) {
+        return {};
+    }
+    return raw;
+}
+
+UniquePidl ResolveRecoveryPidlForMissingPath(const std::wstring& missingFsPath) {
+    if (!missingFsPath.empty()) {
+        std::filesystem::path cur(missingFsPath);
+        for (int depth = 0; depth < 32; ++depth) {
+            std::filesystem::path parent = cur.parent_path();
+            if (parent.empty() || parent == cur) {
+                break;
+            }
+            const std::wstring ps = parent.wstring();
+            const DWORD attrs = GetFileAttributesW(ps.c_str());
+            if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+                if (UniquePidl pidl = ParsePathToPidl(ps)) {
+                    return pidl;
+                }
+            }
+            cur = std::move(parent);
+        }
+    }
+    return GetKnownFolderPidl(FOLDERID_ComputerFolder);
+}
+
 bool GetDirectoryLastWriteTime(const std::wstring& dirPath, FILETIME& outFt) {
     outFt = {};
     if (dirPath.empty()) return false;
@@ -156,7 +219,6 @@ std::vector<ViewItemEntry> CloneViewItems(const std::vector<ViewItemEntry>& src)
 MainWindow::MainWindow(AppConfig config, std::filesystem::path dataDir)
     : m_config(std::move(config)), m_dataDir(std::move(dataDir)) {
     SetAppLanguage(m_config.language);
-    m_darkMode = ResolveDarkMode(m_config.theme_mode);
     if (!m_dataDir.empty()) {
         m_configPath = m_dataDir / L"config.json";
         m_sessionPath = m_dataDir / L"session.json";
@@ -173,10 +235,10 @@ int MainWindow::Scale(int dip) const noexcept {
     return MulDiv(dip, static_cast<int>(m_dpi), 96);
 }
 
-PaneVisibilityConfig MainWindow::CurrentPaneVisibility() const noexcept {
+PaneVisibilityConfig MainWindow::CurrentPaneVisibility(int paneIndex) const noexcept {
     return PaneVisibilityConfig{
         .statusBar = m_config.show_status_bar,
-        .navPane = m_config.show_nav_pane,
+        .navPane = (paneIndex == 0) ? m_config.show_nav_pane : false,
         .previewPane = m_config.show_preview_pane,
         .detailsPane = m_config.show_details_pane,
     };
@@ -373,8 +435,6 @@ bool MainWindow::Create(int nCmdShow, bool enableSingleInstancePipe) {
         });
     m_bookmarkBar.SetVisible(m_config.show_bookmark_bar);
 
-    ApplyThemeFromConfig();
-
     m_mouseHook.Install(this);
     if (m_config.intercept_win_e) {
         m_winEHook.Install(m_hwnd, WM_APP_WIN_E);
@@ -391,17 +451,22 @@ bool MainWindow::Create(int nCmdShow, bool enableSingleInstancePipe) {
     LayoutChildren();
     ShowWindow(m_hwnd, nCmdShow);
     UpdateWindow(m_hwnd);
+    SetTimer(m_hwnd, kIdleHibernateTimerId, kIdleHibernateCheckMs, nullptr);
     return true;
 }
 
 void MainWindow::Destroy() {
     if (m_hwnd && IsWindow(m_hwnd)) {
         KillTimer(m_hwnd, kSessionSaveTimerId);
+        KillTimer(m_hwnd, kIdleHibernateTimerId);
+        KillTimer(m_hwnd, kTrayHibernateTimerId);
         if (m_sessionDirty && !m_sessionPath.empty() &&
             (!m_panes[0].tabs.empty() || !m_panes[1].tabs.empty())) {
             SaveSessionNow();
         }
     }
+
+    m_backBuffer.Reset();
 
     m_trayIcon.Hide();
     m_bookmarkMenu.DismissAll();
@@ -432,21 +497,6 @@ void MainWindow::Destroy() {
     m_iconCache.Shutdown();
 }
 
-void MainWindow::ApplyThemeFromConfig() {
-    m_darkMode = ResolveDarkMode(m_config.theme_mode);
-    ApplyAppDarkMode(m_darkMode);
-    if (m_hwnd) ApplyWindowDarkMode(m_hwnd, m_darkMode);
-    m_tabStrip.SetDarkMode(m_darkMode);
-    m_navBar.SetDarkMode(m_darkMode);
-    m_bookmarkBar.SetDarkMode(m_darkMode);
-    m_bookmarkMenu.SetDarkMode(m_darkMode);
-    m_quickSearch.SetDarkMode(m_darkMode);
-    m_commandPalette.SetDarkMode(m_darkMode);
-    if (m_hwnd && IsWindow(m_hwnd)) {
-        InvalidateRect(m_hwnd, nullptr, TRUE);
-    }
-}
-
 void MainWindow::UpdateTrayPresence() {
     if (!m_hwnd || !IsWindow(m_hwnd)) return;
     const bool needTray = m_config.close_to_tray ||
@@ -466,10 +516,7 @@ void MainWindow::UpdateTrayPresence() {
                     RestoreFromTray();
                     OpenSettingsPage();
                 },
-                .onExit = [this]() {
-                    m_forceQuit = true;
-                    PostMessageW(m_hwnd, WM_CLOSE, 0, 0);
-                },
+                .onExit = [this]() { RequestExitApplication(); },
             });
     } else {
         m_trayIcon.Hide();
@@ -478,6 +525,7 @@ void MainWindow::UpdateTrayPresence() {
 
 void MainWindow::RestoreFromTray() {
     if (!m_hwnd || !IsWindow(m_hwnd)) return;
+    KillTimer(m_hwnd, kTrayHibernateTimerId);
     if (!IsWindowVisible(m_hwnd)) {
         ShowWindow(m_hwnd, SW_SHOW);
     }
@@ -486,6 +534,7 @@ void MainWindow::RestoreFromTray() {
     }
     SetForegroundWindow(m_hwnd);
     LayoutChildren();
+    ValidateTabsAndRecoverInvalidPaths();
     if (m_panes[0].tabs.empty() && m_panes[1].tabs.empty()) {
         OpenNewTab(nullptr, true);
     } else if (auto* active = ActiveTab()) {
@@ -605,12 +654,10 @@ void MainWindow::PaintMainWindow(HDC hdc) {
     const int h = rc.bottom - rc.top;
     if (w <= 0 || h <= 0) return;
 
-    const ThemePalette& pal = GetThemePalette(m_darkMode);
+    const ThemePalette& pal = GetThemePalette();
 
     if (!m_splitView) {
-        HBRUSH bg = CreateSolidBrush(pal.barBg);
-        FillRect(hdc, &rc, bg);
-        DeleteObject(bg);
+        FillSolidRect(hdc, rc, pal.barBg);
         return;
     }
 
@@ -619,42 +666,29 @@ void MainWindow::PaintMainWindow(HDC hdc) {
     const int ah = area.bottom - area.top;
     if (aw <= 0 || ah <= 0) return;
 
-    HDC memDc = CreateCompatibleDC(hdc);
-    HBITMAP memBmp = CreateCompatibleBitmap(hdc, w, h);
-    HGDIOBJ oldBmp = SelectObject(memDc, memBmp);
+    HDC memDc = m_backBuffer.Begin(hdc, w, h);
+    if (!memDc) return;
     HGDIOBJ oldFont = m_paneHeaderFont ? SelectObject(memDc, m_paneHeaderFont.get()) : nullptr;
 
-    HBRUSH bgBrush = CreateSolidBrush(pal.barBg);
-    FillRect(memDc, &rc, bgBrush);
-    DeleteObject(bgBrush);
+    FillSolidRect(memDc, rc, pal.barBg);
     SetBkMode(memDc, TRANSPARENT);
 
     // Paint splitter
-    HBRUSH splitBr = CreateSolidBrush((m_draggingSplitter || m_hoverSplitter) ? pal.splitterHoverBg : pal.splitterBg);
-    FillRect(memDc, &m_splitterRect, splitBr);
-    DeleteObject(splitBr);
+    FillSolidRect(memDc, m_splitterRect,
+                  (m_draggingSplitter || m_hoverSplitter) ? pal.splitterHoverBg : pal.splitterBg);
 
     // Paint Left & Right pane headers
     for (int p = 0; p < 2; ++p) {
         const RECT& hdr = m_paneHeaderRect[p];
         const bool isActive = (m_activePane == p);
-        HBRUSH hbr = CreateSolidBrush(isActive ? pal.paneHeaderActiveBg : pal.paneHeaderBg);
-        FillRect(memDc, &hdr, hbr);
-        DeleteObject(hbr);
+        FillSolidRect(memDc, hdr, isActive ? pal.paneHeaderActiveBg : pal.paneHeaderBg);
 
         if (isActive) {
             RECT acc{hdr.left, hdr.top, hdr.right, hdr.top + Scale(2)};
-            HBRUSH abr = CreateSolidBrush(pal.accent);
-            FillRect(memDc, &acc, abr);
-            DeleteObject(abr);
+            FillSolidRect(memDc, acc, pal.accent);
         }
 
-        HPEN bPen = CreatePen(PS_SOLID, 1, pal.barDivider);
-        HGDIOBJ oldPen = SelectObject(memDc, bPen);
-        MoveToEx(memDc, hdr.left, hdr.bottom - 1, nullptr);
-        LineTo(memDc, hdr.right, hdr.bottom - 1);
-        SelectObject(memDc, oldPen);
-        DeleteObject(bPen);
+        DrawLineSolid(memDc, hdr.left, hdr.bottom - 1, hdr.right, hdr.bottom - 1, pal.barDivider);
 
         const TabSession* active = PaneActiveTab(p);
         const std::wstring sideLabel = (p == 0) ? Tr(L"左栏", L"Left") : Tr(L"右栏", L"Right");
@@ -678,11 +712,8 @@ void MainWindow::PaintMainWindow(HDC hdc) {
         }
     }
 
-    BitBlt(hdc, area.left, area.top, aw, ah, memDc, area.left, area.top, SRCCOPY);
+    m_backBuffer.End(hdc, area.left, area.top, aw, ah, area.left, area.top);
     if (oldFont) SelectObject(memDc, oldFont);
-    SelectObject(memDc, oldBmp);
-    DeleteObject(memBmp);
-    DeleteDC(memDc);
 }
 
 size_t MainWindow::InsertTabInPane(int paneIndex, PCIDLIST_ABSOLUTE pidl, bool pinned) {
@@ -705,11 +736,14 @@ size_t MainWindow::InsertTabInPane(int paneIndex, PCIDLIST_ABSOLUTE pidl, bool p
         initialPidl.get(),
         m_config.show_status_bar,
         [this, tabId](TabSession&) { OnTabStateChanged(tabId); },
-        CurrentPaneVisibility(),
+        CurrentPaneVisibility(paneIndex),
         &m_iconCache,
         m_hwnd,
         WM_APP_TAB_ICON_READY);
     session->SetPinned(pinned);
+    session->SetNavigationPendingCallback([this, tabId](TabSession&, PCIDLIST_ABSOLUTE targetPidl) {
+        return OnTabNavigationPending(tabId, targetPidl);
+    });
 
     size_t insertPos = pane.tabs.size();
     if (pinned) {
@@ -742,7 +776,46 @@ size_t MainWindow::OpenNewTab(PCIDLIST_ABSOLUTE pidl, bool activate, bool pinned
     return insertPos;
 }
 
+std::optional<std::pair<int, size_t>> MainWindow::FindTabByPath(std::wstring_view path) const {
+    const std::wstring targetKey = NormalizePathKey(path);
+    if (targetKey.empty()) {
+        return std::nullopt;
+    }
+    const int firstPane = m_splitView ? m_activePane : 0;
+    const int paneCount = m_splitView ? 2 : 1;
+    for (int offset = 0; offset < paneCount; ++offset) {
+        const int p = (firstPane + offset) % 2;
+        const auto& tabs = m_panes[p].tabs;
+        for (size_t i = 0; i < tabs.size(); ++i) {
+            const TabSession* t = tabs[i].get();
+            if (!t) continue;
+            if (NormalizePathKey(t->AddressPath()) == targetKey ||
+                NormalizePathKey(t->CurrentFileSystemPath()) == targetKey) {
+                return std::make_pair(p, i);
+            }
+        }
+    }
+    return std::nullopt;
+}
+
+bool MainWindow::ActivateExistingTabForPath(std::wstring_view path) {
+    auto found = FindTabByPath(path);
+    if (!found.has_value()) {
+        return false;
+    }
+    const int p = found->first;
+    const size_t idx = found->second;
+    if (m_splitView && m_activePane != p) {
+        SetActivePane(p);
+    }
+    return SwitchToTabInPane(p, idx, true);
+}
+
 size_t MainWindow::OpenNewTabPath(std::wstring_view path, bool activate, bool pinned) {
+    if (activate && m_config.activate_existing_tab_on_open && ActivateExistingTabForPath(path)) {
+        const auto& pane = ActivePane();
+        return pane.activeIndex.value_or(0);
+    }
     UniquePidl pidl = ParsePathToPidl(path);
     return OpenNewTab(pidl.get(), activate, pinned);
 }
@@ -799,6 +872,12 @@ bool MainWindow::SwitchToTabInPane(int paneIndex, size_t index, bool focusView) 
 
     const RECT viewBounds = ComputePaneViewBounds(paneIndex);
     if (!target->IsInitialized()) {
+        const std::wstring fs = target->CurrentFileSystemPath();
+        if (!fs.empty() && GetFileAttributesW(fs.c_str()) == INVALID_FILE_ATTRIBUTES) {
+            if (UniquePidl rec = ResolveRecoveryPidlForMissingPath(fs)) {
+                target->NavigateToPidl(rec.get());
+            }
+        }
         target->EnsureInitialized(m_hwnd, viewBounds);
     } else {
         target->SetBounds(viewBounds);
@@ -838,7 +917,11 @@ bool MainWindow::CloseTab(size_t index) {
             if (static_cast<int>(m_closedTabs.size()) >= m_config.closed_tab_history_limit) {
                 m_closedTabs.pop_front();
             }
-            m_closedTabs.push_back(ClonePidl(victim->CurrentPidl()));
+            m_closedTabs.push_back(ClosedTabEntry{
+                .pidl = ClonePidl(victim->CurrentPidl()),
+                .title = victim->DisplayTitle(),
+                .path = victim->AddressPath(),
+            });
         }
         victim->Destroy();
     }
@@ -860,6 +943,7 @@ bool MainWindow::CloseTab(size_t index) {
                 m_activePane = 0;
                 m_navBar.SetSplitViewActive(false);
                 LayoutChildren();
+                ApplyPaneVisibilityToAllTabs();
                 SyncUiWithActiveTab();
                 ScheduleSessionSave();
                 return true;
@@ -875,6 +959,7 @@ bool MainWindow::CloseTab(size_t index) {
             SaveSessionNow();
             UpdateTrayPresence();
             ShowWindow(m_hwnd, SW_HIDE);
+            ArmTrayHibernateTimer();
             return true;
         }
 
@@ -903,10 +988,15 @@ bool MainWindow::CloseTab(size_t index) {
 }
 
 bool MainWindow::ReopenClosedTab() {
-    if (m_closedTabs.empty()) return false;
-    UniquePidl pidl = std::move(m_closedTabs.back());
-    m_closedTabs.pop_back();
-    OpenNewTab(pidl.get(), true);
+    return ReopenClosedTabAt(0);
+}
+
+bool MainWindow::ReopenClosedTabAt(size_t indexFromBack) {
+    if (indexFromBack >= m_closedTabs.size()) return false;
+    const size_t idx = m_closedTabs.size() - 1 - indexFromBack;
+    ClosedTabEntry entry = std::move(m_closedTabs[idx]);
+    m_closedTabs.erase(m_closedTabs.begin() + static_cast<ptrdiff_t>(idx));
+    OpenNewTab(entry.pidl.get(), true);
     return true;
 }
 
@@ -1036,7 +1126,11 @@ void MainWindow::CloseOtherTabs(size_t keepIndex) {
                 if (static_cast<int>(m_closedTabs.size()) >= m_config.closed_tab_history_limit) {
                     m_closedTabs.pop_front();
                 }
-                m_closedTabs.push_back(ClonePidl(pane.tabs[i]->CurrentPidl()));
+                m_closedTabs.push_back(ClosedTabEntry{
+                    .pidl = ClonePidl(pane.tabs[i]->CurrentPidl()),
+                    .title = pane.tabs[i]->DisplayTitle(),
+                    .path = pane.tabs[i]->AddressPath(),
+                });
             }
             pane.tabs[i]->Destroy();
             pane.tabs.erase(pane.tabs.begin() + static_cast<ptrdiff_t>(i));
@@ -1064,7 +1158,11 @@ void MainWindow::CloseTabsToRight(size_t index) {
                 if (static_cast<int>(m_closedTabs.size()) >= m_config.closed_tab_history_limit) {
                     m_closedTabs.pop_front();
                 }
-                m_closedTabs.push_back(ClonePidl(pane.tabs[i]->CurrentPidl()));
+                m_closedTabs.push_back(ClosedTabEntry{
+                    .pidl = ClonePidl(pane.tabs[i]->CurrentPidl()),
+                    .title = pane.tabs[i]->DisplayTitle(),
+                    .path = pane.tabs[i]->AddressPath(),
+                });
             }
             pane.tabs[i]->Destroy();
             pane.tabs.erase(pane.tabs.begin() + static_cast<ptrdiff_t>(i));
@@ -1150,6 +1248,7 @@ void MainWindow::ToggleSplitView() {
         if (auto* right = PaneActiveTab(1)) {
             right->SetVisible(false);
         }
+        m_pendingRightNavPidl.reset();
         m_splitView = false;
         m_activePane = 0;
         m_navBar.SetSplitViewActive(false);
@@ -1193,9 +1292,115 @@ TabSession* MainWindow::PaneActiveTab(int paneIndex) const noexcept {
     return pane.tabs[*pane.activeIndex].get();
 }
 
+bool MainWindow::TransferSelectedToOppositePane(bool move, bool silent) {
+    if (!m_splitView) return false;
+    TabSession* src = PaneActiveTab(m_activePane);
+    TabSession* dst = PaneActiveTab(1 - m_activePane);
+    if (!src || !dst) return false;
+
+    const std::vector<std::wstring> selected = src->SelectedItemPaths();
+    const std::wstring dstDir = dst->CurrentFileSystemPath();
+    if (selected.empty() || dstDir.empty()) return false;
+
+    const bool ok = TransferFilesToFolder(m_hwnd, selected, dstDir, move, silent);
+    if (ok) {
+        if (move) {
+            src->Refresh();
+        }
+        dst->Refresh();
+    }
+    return ok;
+}
+
+bool MainWindow::SyncOppositePaneToActive() {
+    TabSession* active = ActiveTab();
+    if (!active || !active->CurrentPidl()) return false;
+    UniquePidl pidl = ClonePidl(active->CurrentPidl());
+    if (!pidl) return false;
+
+    const int srcPane = m_splitView ? m_activePane : 0;
+    if (!m_splitView) {
+        ToggleSplitView();
+    }
+    const int oppPane = 1 - srcPane;
+    TabSession* opp = PaneActiveTab(oppPane);
+    if (!opp) return false;
+    if (!opp->IsInitialized()) {
+        opp->EnsureInitialized(m_hwnd, ComputePaneViewBounds(oppPane));
+    }
+    opp->SetVisible(true);
+    const bool ok = opp->NavigateToPidl(pidl.get());
+    SyncUiWithActiveTab();
+    ScheduleSessionSave();
+    return ok;
+}
+
+bool MainWindow::SwapPanesFolders() {
+    if (!m_splitView) return false;
+    TabSession* left = PaneActiveTab(0);
+    TabSession* right = PaneActiveTab(1);
+    if (!left || !right || !left->CurrentPidl() || !right->CurrentPidl()) return false;
+
+    UniquePidl lp = ClonePidl(left->CurrentPidl());
+    UniquePidl rp = ClonePidl(right->CurrentPidl());
+    if (!lp || !rp) return false;
+
+    if (!left->IsInitialized()) left->EnsureInitialized(m_hwnd, ComputePaneViewBounds(0));
+    if (!right->IsInitialized()) right->EnsureInitialized(m_hwnd, ComputePaneViewBounds(1));
+    left->SetVisible(true);
+    right->SetVisible(true);
+
+    const bool ok1 = left->NavigateToPidl(rp.get());
+    const bool ok2 = right->NavigateToPidl(lp.get());
+    SyncUiWithActiveTab();
+    ScheduleSessionSave();
+    return ok1 && ok2;
+}
+
+bool MainWindow::OpenSelectedOrCurrentInOppositePane() {
+    TabSession* src = ActiveTab();
+    if (!src) return false;
+
+    UniquePidl targetPidl;
+    const std::vector<std::wstring> selected = src->SelectedItemPaths();
+    if (!selected.empty()) {
+        const DWORD attrs = GetFileAttributesW(selected.front().c_str());
+        if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+            targetPidl = ParsePathToPidl(selected.front());
+        }
+    }
+    if (!targetPidl && src->CurrentPidl()) {
+        targetPidl = ClonePidl(src->CurrentPidl());
+    }
+    if (!targetPidl) return false;
+
+    if (!m_splitView) {
+        ToggleSplitView();
+        if (auto* opp = PaneActiveTab(1)) {
+            if (!opp->IsInitialized()) {
+                opp->EnsureInitialized(m_hwnd, ComputePaneViewBounds(1));
+            }
+            opp->SetVisible(true);
+            opp->NavigateToPidl(targetPidl.get());
+        }
+        SyncUiWithActiveTab();
+        ScheduleSessionSave();
+        return true;
+    }
+
+    const int oppPane = 1 - m_activePane;
+    const size_t idx = InsertTabInPane(oppPane, targetPidl.get(), false);
+    if (auto* tab = m_panes[oppPane].tabs[idx].get()) {
+        if (!tab->IsInitialized()) {
+            tab->EnsureInitialized(m_hwnd, ComputePaneViewBounds(oppPane));
+        }
+    }
+    return SwitchToTabInPane(oppPane, idx, false);
+}
+
 void MainWindow::ApplyPaneVisibilityToAllTabs() {
-    const PaneVisibilityConfig vis = CurrentPaneVisibility();
     for (int p = 0; p < 2; ++p) {
+        const PaneVisibilityConfig vis = CurrentPaneVisibility(p);
         const RECT bounds = ComputePaneViewBounds(p);
         for (auto& tab : m_panes[p].tabs) {
             if (tab) {
@@ -1275,9 +1480,11 @@ bool MainWindow::SaveCurrentAsWorkspace(const std::wstring& name) {
     if (!replaced) {
         m_workspaces.push_back(std::move(prof));
     }
+    m_activeWorkspaceName = name;
     if (!m_workspacesPath.empty()) {
         SaveWorkspacesAtomic(m_workspacesPath, m_workspaces);
     }
+    SyncUiWithActiveTab();
     return true;
 }
 
@@ -1285,6 +1492,7 @@ bool MainWindow::SwitchToWorkspace(const std::wstring& name) {
     for (const auto& w : m_workspaces) {
         if (_wcsicmp(w.name.c_str(), name.c_str()) == 0) {
             if (w.session.tabs.empty()) return false;
+            m_activeWorkspaceName = w.name;
             ApplySessionState(w.session, false);
             ScheduleSessionSave();
             return true;
@@ -1296,14 +1504,147 @@ bool MainWindow::SwitchToWorkspace(const std::wstring& name) {
 bool MainWindow::DeleteWorkspace(const std::wstring& name) {
     for (auto it = m_workspaces.begin(); it != m_workspaces.end(); ++it) {
         if (_wcsicmp(it->name.c_str(), name.c_str()) == 0) {
+            if (_wcsicmp(m_activeWorkspaceName.c_str(), it->name.c_str()) == 0) {
+                m_activeWorkspaceName.clear();
+            }
             m_workspaces.erase(it);
             if (!m_workspacesPath.empty()) {
                 SaveWorkspacesAtomic(m_workspacesPath, m_workspaces);
             }
+            SyncUiWithActiveTab();
             return true;
         }
     }
     return false;
+}
+
+void MainWindow::SyncActiveWorkspaceIfNeeded(const SessionState& snapshot) {
+    if (!m_config.auto_sync_active_workspace || m_activeWorkspaceName.empty()) {
+        return;
+    }
+    for (auto& w : m_workspaces) {
+        if (_wcsicmp(w.name.c_str(), m_activeWorkspaceName.c_str()) == 0) {
+            w.session = snapshot;
+            w.session.window.valid = false;
+            if (!m_workspacesPath.empty()) {
+                SaveWorkspacesAtomic(m_workspacesPath, m_workspaces);
+            }
+            return;
+        }
+    }
+}
+
+void MainWindow::TrimWorkingSet() noexcept {
+    SetProcessWorkingSetSizeEx(
+        GetCurrentProcess(),
+        static_cast<SIZE_T>(-1),
+        static_cast<SIZE_T>(-1),
+        0);
+}
+
+void MainWindow::ArmTrayHibernateTimer() {
+    if (!m_hwnd || !IsWindow(m_hwnd)) return;
+    KillTimer(m_hwnd, kTrayHibernateTimerId);
+    if (m_config.tray_hibernate_delay_seconds == 0) {
+        HibernateForTray();
+    } else if (m_config.tray_hibernate_delay_seconds > 0) {
+        SetTimer(
+            m_hwnd,
+            kTrayHibernateTimerId,
+            static_cast<UINT>(m_config.tray_hibernate_delay_seconds) * 1000U,
+            nullptr);
+    }
+}
+
+size_t MainWindow::HibernateIdleTabs(ULONGLONG idleThresholdMs) {
+    const ULONGLONG now = GetTickCount64();
+    if (!m_qsCache.folderKey.empty() &&
+        (m_qsCache.cacheTick == 0 || (now - m_qsCache.cacheTick) > kQsCacheTtlMs)) {
+        InvalidateQuickSearchCache();
+    }
+
+    size_t hibernated = 0;
+    for (int p = 0; p < 2; ++p) {
+        const auto& pane = m_panes[p];
+        const bool isActivePaneProtected = (p == 0 || m_splitView);
+        for (size_t i = 0; i < pane.tabs.size(); ++i) {
+            TabSession* t = pane.tabs[i].get();
+            if (!t || !t->IsInitialized()) continue;
+            const bool isPaneActive = isActivePaneProtected &&
+                                      pane.activeIndex.has_value() &&
+                                      i == *pane.activeIndex;
+            if (isPaneActive || t->IsPinned()) continue;
+            if (now >= t->LastAccessTick() && (now - t->LastAccessTick()) >= idleThresholdMs) {
+                t->Hibernate();
+                ++hibernated;
+            }
+        }
+    }
+    return hibernated;
+}
+
+size_t MainWindow::HibernateForTray() {
+    const int keepPane = m_splitView ? m_activePane : 0;
+    size_t hibernated = 0;
+    for (int p = 0; p < 2; ++p) {
+        const auto& pane = m_panes[p];
+        for (size_t i = 0; i < pane.tabs.size(); ++i) {
+            TabSession* t = pane.tabs[i].get();
+            if (!t || !t->IsInitialized()) continue;
+            const bool keepSingleActive = (p == keepPane) &&
+                                          pane.activeIndex.has_value() &&
+                                          i == *pane.activeIndex;
+            if (!keepSingleActive) {
+                t->Hibernate();
+                ++hibernated;
+            }
+        }
+    }
+
+    InvalidateQuickSearchCache();
+    m_quickSearch.ReleaseMemory();
+    m_commandPalette.Hide(false);
+    m_bookmarkMenu.DismissAll();
+    m_tabStrip.ReleaseBackBuffer();
+    m_navBar.ReleaseBackBuffer();
+    m_bookmarkBar.ReleaseBackBuffer();
+    m_backBuffer.Reset();
+    m_iconCache.TrimToEntries(64);
+    TrimWorkingSet();
+    return hibernated;
+}
+
+size_t MainWindow::ValidateTabsAndRecoverInvalidPaths() {
+    size_t recovered = 0;
+    for (int p = 0; p < 2; ++p) {
+        auto& pane = m_panes[p];
+        for (size_t i = 0; i < pane.tabs.size(); ++i) {
+            TabSession* t = pane.tabs[i].get();
+            if (!t) continue;
+            const std::wstring fsPath = t->CurrentFileSystemPath();
+            if (fsPath.empty()) continue;
+            const DWORD attrs = GetFileAttributesW(fsPath.c_str());
+            if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+                continue;
+            }
+            if (UniquePidl fallback = ResolveRecoveryPidlForMissingPath(fsPath)) {
+                t->NavigateToPidl(fallback.get());
+                ++recovered;
+            }
+        }
+    }
+    if (recovered > 0) {
+        SyncUiWithActiveTab();
+        ScheduleSessionSave();
+    }
+    return recovered;
+}
+
+void MainWindow::RequestExitApplication() {
+    m_forceQuit = true;
+    if (m_hwnd && IsWindow(m_hwnd)) {
+        PostMessageW(m_hwnd, WM_CLOSE, 0, 0);
+    }
 }
 
 void MainWindow::RecordRecentLocation(const std::wstring& title, const std::wstring& path) {
@@ -1740,10 +2081,8 @@ void MainWindow::ShowSettingsMenu(POINT screenPt) {
         kPreviewPane = 105,
         kDetailsPane = 106,
         kSplitView = 107,
-        kThemeSystem = 110,
-        kThemeLight = 111,
-        kThemeDark = 112,
         kSaveWorkspace = 120,
+        kToggleAutoSyncWorkspace = 121,
         kDblClickGoUp = 130,
         kDblClickTabNew = 131,
         kRestoreSession = 132,
@@ -1779,18 +2118,16 @@ void MainWindow::ShowSettingsMenu(POINT screenPt) {
     AppendMenuW(panesMenu, flags(m_splitView), kSplitView, Tr(L"双栏分屏视图 (F3)", L"Dual Pane Split View (F3)"));
     AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(panesMenu), Tr(L"视图与窗格", L"View & Panes"));
 
-    HMENU themeMenu = CreatePopupMenu();
-    AppendMenuW(themeMenu, flags(m_config.theme_mode == ThemeMode::System), kThemeSystem, Tr(L"跟随系统", L"System"));
-    AppendMenuW(themeMenu, flags(m_config.theme_mode == ThemeMode::Light), kThemeLight, Tr(L"浅色模式", L"Light"));
-    AppendMenuW(themeMenu, flags(m_config.theme_mode == ThemeMode::Dark), kThemeDark, Tr(L"深色模式", L"Dark"));
-    AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(themeMenu), Tr(L"外观主题", L"Theme"));
-
     HMENU wsMenu = CreatePopupMenu();
     AppendMenuW(wsMenu, MF_STRING, kSaveWorkspace, Tr(L"保存当前会话为工作区...", L"Save Current as Workspace..."));
+    AppendMenuW(wsMenu, flags(m_config.auto_sync_active_workspace), kToggleAutoSyncWorkspace,
+                Tr(L"自动同步当前工作区", L"Auto-sync Active Workspace"));
     if (!m_workspaces.empty()) {
         AppendMenuW(wsMenu, MF_SEPARATOR, 0, nullptr);
         for (size_t i = 0; i < m_workspaces.size() && i < 50; ++i) {
-            AppendMenuW(wsMenu, MF_STRING, kWorkspaceSwitchBase + static_cast<UINT>(i),
+            const bool isCurrentWs = !m_activeWorkspaceName.empty() &&
+                                     _wcsicmp(m_activeWorkspaceName.c_str(), m_workspaces[i].name.c_str()) == 0;
+            AppendMenuW(wsMenu, flags(isCurrentWs), kWorkspaceSwitchBase + static_cast<UINT>(i),
                         EscapeMenuLabel(m_workspaces[i].name).c_str());
         }
         AppendMenuW(wsMenu, MF_SEPARATOR, 0, nullptr);
@@ -1819,7 +2156,9 @@ void MainWindow::ShowSettingsMenu(POINT screenPt) {
     AppendMenuW(menu, MF_STRING, kImportOneCommander, Tr(L"导入 OneCommander 收藏夹", L"Import OneCommander Favorites"));
     AppendMenuW(menu, MF_STRING, kOpenDataDir, Tr(L"打开配置与数据目录", L"Open Config & Data Folder"));
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(menu, MF_STRING, kExitApp, Tr(L"退出 Etab", L"Exit Etab"));
+    const std::wstring versionText = std::wstring(L"Etab v") + kAppVersion;
+    AppendMenuW(menu, MF_STRING | MF_DISABLED | MF_GRAYED, 0, versionText.c_str());
+    AppendMenuW(menu, MF_STRING, kExitApp, Tr(L"退出 Etab\tCtrl+Q", L"Exit Etab\tCtrl+Q"));
 
     const UINT cmd = TrackPopupMenu(
         menu, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTALIGN | TPM_RIGHTBUTTON,
@@ -1851,21 +2190,6 @@ void MainWindow::ShowSettingsMenu(POINT screenPt) {
     case kPreviewPane: TogglePreviewPane(); break;
     case kDetailsPane: ToggleDetailsPane(); break;
     case kSplitView: ToggleSplitView(); break;
-    case kThemeSystem:
-        m_config.theme_mode = ThemeMode::System;
-        ApplyThemeFromConfig();
-        saveConfig = true;
-        break;
-    case kThemeLight:
-        m_config.theme_mode = ThemeMode::Light;
-        ApplyThemeFromConfig();
-        saveConfig = true;
-        break;
-    case kThemeDark:
-        m_config.theme_mode = ThemeMode::Dark;
-        ApplyThemeFromConfig();
-        saveConfig = true;
-        break;
     case kSaveWorkspace: {
         auto wsName = ShowTextInputDialog(
             m_hwnd, Tr(L"保存工作区", L"Save Workspace"),
@@ -1875,6 +2199,13 @@ void MainWindow::ShowSettingsMenu(POINT screenPt) {
         }
         break;
     }
+    case kToggleAutoSyncWorkspace:
+        m_config.auto_sync_active_workspace = !m_config.auto_sync_active_workspace;
+        if (m_config.auto_sync_active_workspace) {
+            SyncActiveWorkspaceIfNeeded(BuildSessionState());
+        }
+        saveConfig = true;
+        break;
     case kDblClickGoUp:
         m_config.double_click_blank_go_up = !m_config.double_click_blank_go_up;
         saveConfig = true;
@@ -1925,8 +2256,7 @@ void MainWindow::ShowSettingsMenu(POINT screenPt) {
         if (!m_dataDir.empty()) OpenNewTabPath(m_dataDir.wstring(), true);
         break;
     case kExitApp:
-        m_forceQuit = true;
-        PostMessageW(m_hwnd, WM_CLOSE, 0, 0);
+        RequestExitApplication();
         break;
     default: break;
     }
@@ -1956,7 +2286,6 @@ void MainWindow::OpenSettingsPage() {
     m_bookmarkBar.SetCloseMenuOnMiddleClick(m_config.close_menu_on_middle_click);
     LayoutChildren();
     m_bookmarkBar.Refresh();
-    ApplyThemeFromConfig();
     UpdateTrayPresence();
 
     if (paneChanged) {
@@ -2079,6 +2408,7 @@ void MainWindow::SaveSessionAsync() {
     if (m_sessionPath.empty()) return;
     SessionState snapshot = BuildSessionState();
     m_sessionDirty = false;
+    SyncActiveWorkspaceIfNeeded(snapshot);
     {
         std::lock_guard<std::mutex> lock(m_sessionMutex);
         EnsureSessionWorkerStarted();
@@ -2145,12 +2475,14 @@ SessionState MainWindow::BuildSessionState() const {
 
 void MainWindow::SaveSessionNow() {
     if (m_sessionPath.empty()) return;
+    const SessionState snapshot = BuildSessionState();
     {
         std::unique_lock<std::mutex> lock(m_sessionMutex);
         m_pendingSessionSave.reset();
         m_sessionCv.wait(lock, [this]() { return !m_sessionSaveInProgress; });
-        SaveSessionAtomic(m_sessionPath, BuildSessionState());
+        SaveSessionAtomic(m_sessionPath, snapshot);
     }
+    SyncActiveWorkspaceIfNeeded(snapshot);
     m_sessionDirty = false;
 }
 
@@ -2347,6 +2679,11 @@ std::string MainWindow::HandleIpcJson(const std::string& requestJson) {
                 return nlohmann::json({{"ok", navOk}}).dump();
             }
 
+            if (activate && m_config.activate_existing_tab_on_open && ActivateExistingTabForPath(path)) {
+                BringToForeground();
+                return R"({"ok":true})";
+            }
+
             if (newTab || ActivePane().tabs.empty()) {
                 OpenNewTab(pidl.get(), activate);
                 if (activate) BringToForeground();
@@ -2401,6 +2738,27 @@ std::string MainWindow::HandleIpcJson(const std::string& requestJson) {
     }
 }
 
+bool MainWindow::OnTabNavigationPending(uint64_t tabId, PCIDLIST_ABSOLUTE pidl) {
+    if (!m_splitView || m_activePane != 1 || !pidl) {
+        return true;
+    }
+    TabSession* leftActive = PaneActiveTab(0);
+    if (!leftActive || leftActive->Id() != tabId || !PaneActiveTab(1)) {
+        return true;
+    }
+    const bool fromNavPane =
+        leftActive->IsNavPaneHwnd(GetFocus()) ||
+        (m_lastNavPaneInteractTick != 0 && (GetTickCount64() - m_lastNavPaneInteractTick) <= 1500);
+    if (!fromNavPane) {
+        return true;
+    }
+    m_pendingRightNavPidl = ClonePidl(pidl);
+    if (m_hwnd && IsWindow(m_hwnd)) {
+        PostMessageW(m_hwnd, WM_APP_REDIRECT_NAV_TO_RIGHT, 0, 0);
+    }
+    return false;
+}
+
 void MainWindow::OnTabStateChanged(uint64_t tabId) {
     InvalidateQuickSearchCache();
     for (int p = 0; p < 2; ++p) {
@@ -2440,9 +2798,15 @@ void MainWindow::SyncUiWithActiveTab() {
             !active->History().empty() || !m_recentLocations.empty(),
             active->CanCreateNewFolder());
         if (m_hwnd) {
-            const std::wstring title = active->DisplayTitle().empty()
-                                           ? std::wstring(L"Etab")
-                                           : active->DisplayTitle() + L" - Etab";
+            std::wstring title = active->DisplayTitle().empty()
+                                     ? std::wstring(L"Etab")
+                                     : active->DisplayTitle();
+            if (!m_activeWorkspaceName.empty()) {
+                title += L" [" + m_activeWorkspaceName + L"]";
+            }
+            if (!active->DisplayTitle().empty()) {
+                title += L" - Etab";
+            }
             SetWindowTextW(m_hwnd, title.c_str());
         }
     }
@@ -2505,6 +2869,10 @@ void MainWindow::OnMouseDownInWindow(HWND hwnd) {
         if (const auto* t = PaneActiveTab(p); t && t->ContainerHwnd()) {
             const HWND c = t->ContainerHwnd();
             if (hwnd == c || IsChild(c, hwnd)) {
+                if (p == 0 && t->IsNavPaneHwnd(hwnd)) {
+                    m_lastNavPaneInteractTick = GetTickCount64();
+                    return;
+                }
                 if (m_activePane != p) {
                     SetActivePane(p);
                 }
@@ -2553,7 +2921,9 @@ bool MainWindow::HandleCommandPaletteKey(const MSG& msg) {
 
 void MainWindow::InvalidateQuickSearchCache() {
     m_qsCache.folderKey.clear();
-    m_qsCache.items.clear();
+    m_qsCache.cacheTick = 0;
+    m_qsCache.itemCount = 0;
+    std::vector<ViewItemEntry>{}.swap(m_qsCache.items);
     m_qsChunkTotalCount = 0;
     m_qsChunkNextIndex = 0;
     m_qsChunkTabId = 0;
@@ -2572,12 +2942,14 @@ void MainWindow::ProcessQuickSearchChunk() {
     auto chunk = active->EnumerateCurrentViewItems(kChunkSize, m_qsChunkNextIndex);
     if (!chunk.empty()) {
         m_qsChunkNextIndex += chunk.size();
-        if (m_qsCache.folderKey == m_qsChunkFolderKey) {
+        if (m_qsCache.folderKey == m_qsChunkFolderKey &&
+            m_qsCache.items.size() + chunk.size() <= kQsCacheMaxItems) {
             auto cloned = CloneViewItems(chunk);
             m_qsCache.items.insert(
                 m_qsCache.items.end(),
                 std::make_move_iterator(cloned.begin()),
                 std::make_move_iterator(cloned.end()));
+            m_qsCache.cacheTick = GetTickCount64();
         }
         m_quickSearch.AppendItems(std::move(chunk));
     } else {
@@ -2599,12 +2971,15 @@ bool MainWindow::OpenQuickSearch(std::wstring initialQuery, bool closeOnEmptyBac
     const std::wstring folderKey = NormalizePathKey(active->AddressPath());
     const std::wstring fsPath = active->CurrentFileSystemPath();
     const size_t totalCount = active->GetCurrentViewItemCount();
+    const ULONGLONG nowTick = GetTickCount64();
     FILETIME ft{};
     GetDirectoryLastWriteTime(fsPath, ft);
 
     std::vector<ViewItemEntry> items;
     const bool cacheHit = !folderKey.empty() &&
                           m_qsCache.folderKey == folderKey &&
+                          m_qsCache.cacheTick != 0 &&
+                          (nowTick - m_qsCache.cacheTick) <= kQsCacheTtlMs &&
                           m_qsCache.itemCount == totalCount &&
                           m_qsCache.dirMtime.dwLowDateTime == ft.dwLowDateTime &&
                           m_qsCache.dirMtime.dwHighDateTime == ft.dwHighDateTime &&
@@ -2620,6 +2995,7 @@ bool MainWindow::OpenQuickSearch(std::wstring initialQuery, bool closeOnEmptyBac
         items = active->EnumerateCurrentViewItems(kFirstBatch, 0, &actualTotal);
         m_qsCache.folderKey = folderKey;
         m_qsCache.dirMtime = ft;
+        m_qsCache.cacheTick = nowTick;
         m_qsCache.itemCount = actualTotal;
         m_qsCache.items = CloneViewItems(items);
         m_qsChunkTabId = active->Id();
@@ -2630,8 +3006,9 @@ bool MainWindow::OpenQuickSearch(std::wstring initialQuery, bool closeOnEmptyBac
         items = active->EnumerateCurrentViewItems(10000);
         m_qsCache.folderKey = folderKey;
         m_qsCache.dirMtime = ft;
+        m_qsCache.cacheTick = nowTick;
         m_qsCache.itemCount = totalCount;
-        m_qsCache.items = CloneViewItems(items);
+        m_qsCache.items = (items.size() <= kQsCacheMaxItems) ? CloneViewItems(items) : std::vector<ViewItemEntry>{};
         m_qsChunkTotalCount = 0;
         m_qsChunkNextIndex = 0;
     }
@@ -2649,8 +3026,9 @@ bool MainWindow::OpenQuickSearch(std::wstring initialQuery, bool closeOnEmptyBac
         closeOnEmptyBackspace,
         QuickSearchCallbacks{
             .onHighlightItem = [this](const ViewItemEntry& item) {
-                if (auto* t = ActiveTab(); t && item.absolutePidl) {
-                    t->SelectItemByAbsolutePidl(item.absolutePidl.get(), false);
+                if (auto* t = ActiveTab()) {
+                    if (item.absolutePidl) t->SelectItemByAbsolutePidl(item.absolutePidl.get(), false);
+                    else if (!item.fullPath.empty()) t->SelectFileInCurrentView(item.fullPath, false);
                 }
             },
             .onActivateItem = [this](const ViewItemEntry& item) {
@@ -2665,6 +3043,7 @@ bool MainWindow::OpenQuickSearch(std::wstring initialQuery, bool closeOnEmptyBac
                 }
                 if (auto* t = ActiveTab()) {
                     if (item.absolutePidl) t->SelectItemByAbsolutePidl(item.absolutePidl.get(), true);
+                    else if (!item.fullPath.empty()) t->SelectFileInCurrentView(item.fullPath, true);
                     else t->FocusView();
                 }
                 SHELLEXECUTEINFOW sei{};
@@ -2682,8 +3061,9 @@ bool MainWindow::OpenQuickSearch(std::wstring initialQuery, bool closeOnEmptyBac
                 }
             },
             .onLocateItem = [this](const ViewItemEntry& item) {
-                if (auto* t = ActiveTab(); t && item.absolutePidl) {
-                    t->SelectItemByAbsolutePidl(item.absolutePidl.get(), true);
+                if (auto* t = ActiveTab()) {
+                    if (item.absolutePidl) t->SelectItemByAbsolutePidl(item.absolutePidl.get(), true);
+                    else if (!item.fullPath.empty()) t->SelectFileInCurrentView(item.fullPath, true);
                 }
             },
             .onDeepLocatePath = [this](const std::wstring& fullPath) {
@@ -2718,6 +3098,26 @@ bool MainWindow::OpenCommandPalette(bool commandMode) {
     m_bookmarkMenu.DismissAll();
 
     std::vector<PaletteItem> jumpItems;
+    // 0. Clipboard valid path quick jump
+    if (const std::wstring clipPath = TryReadClipboardExistingPath(m_hwnd); !clipPath.empty()) {
+        PaletteItem it;
+        it.category = Tr(L"剪贴板", L"Clipboard");
+        const std::filesystem::path cp(clipPath);
+        const std::wstring fname = cp.filename().wstring();
+        it.title = fname.empty() ? clipPath : fname;
+        it.subtitle = clipPath;
+        it.keywords = L"clipboard paste jump";
+        const DWORD attrs = GetFileAttributesW(clipPath.c_str());
+        const bool isDir = (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0);
+        it.action = [this, clipPath, isDir]() {
+            if (auto* t = ActiveTab()) {
+                const bool ok = isDir ? t->NavigateToPath(clipPath) : t->NavigateAndSelectFile(clipPath);
+                if (ok) t->FocusView();
+            }
+        };
+        jumpItems.push_back(std::move(it));
+    }
+
     // 1. Open tabs across both panes
     for (int p = 0; p < (m_splitView ? 2 : 1); ++p) {
         const auto& pane = m_panes[p];
@@ -2786,6 +3186,18 @@ bool MainWindow::OpenCommandPalette(bool commandMode) {
         jumpItems.push_back(std::move(it));
     }
 
+    // 5. Recently closed tabs
+    const size_t closedCount = std::min<size_t>(m_closedTabs.size(), 20);
+    for (size_t offset = 0; offset < closedCount; ++offset) {
+        const auto& entry = m_closedTabs[m_closedTabs.size() - 1 - offset];
+        PaletteItem it;
+        it.category = Tr(L"已关闭", L"Closed");
+        it.title = entry.title.empty() ? entry.path : entry.title;
+        it.subtitle = entry.path;
+        it.action = [this, offset]() { ReopenClosedTabAt(offset); };
+        jumpItems.push_back(std::move(it));
+    }
+
     // Commands
     std::vector<PaletteItem> cmdItems;
     auto addCmd = [&](const wchar_t* title, const wchar_t* keywords, const wchar_t* shortcut, std::function<void()> fn) {
@@ -2811,11 +3223,16 @@ bool MainWindow::OpenCommandPalette(bool commandMode) {
     addCmd(Tr(L"切换左右活动分屏", L"Switch Active Pane"), L"switch active pane", L"F6", [this]() {
         if (m_splitView) SetActivePane(1 - m_activePane);
     });
-    addCmd(Tr(L"切换深色 / 浅色主题", L"Toggle Dark / Light Theme"), L"dark light theme", L"", [this]() {
-        m_config.theme_mode = m_darkMode ? ThemeMode::Light : ThemeMode::Dark;
-        ApplyThemeFromConfig();
-        if (!m_configPath.empty()) SaveAppConfigAtomic(m_configPath, m_config);
-    });
+    addCmd(Tr(L"复制选中文件到对侧分栏", L"Copy Selected to Opposite Pane"), L"copy opposite dual pane",
+           L"Alt+Shift+C", [this]() { TransferSelectedToOppositePane(false); });
+    addCmd(Tr(L"移动选中文件到对侧分栏", L"Move Selected to Opposite Pane"), L"move opposite dual pane",
+           L"Alt+Shift+M", [this]() { TransferSelectedToOppositePane(true); });
+    addCmd(Tr(L"同步当前目录到对侧分栏", L"Sync Opposite Pane to Active"), L"sync opposite dual pane",
+           L"Alt+Shift+S", [this]() { SyncOppositePaneToActive(); });
+    addCmd(Tr(L"互换左右分栏目录", L"Swap Left & Right Pane Folders"), L"swap opposite dual pane",
+           L"Alt+Shift+X", [this]() { SwapPanesFolders(); });
+    addCmd(Tr(L"在对侧分栏打开选中文件夹", L"Open in Opposite Pane"), L"open opposite dual pane",
+           L"Alt+Shift+O", [this]() { OpenSelectedOrCurrentInOppositePane(); });
     addCmd(Tr(L"切换左侧导航窗格", L"Toggle Navigation Pane"), L"nav pane sidebar", L"Ctrl+Shift+E", [this]() { ToggleNavPane(); });
     addCmd(Tr(L"切换预览窗格", L"Toggle Preview Pane"), L"preview pane", L"Alt+P", [this]() { TogglePreviewPane(); });
     addCmd(Tr(L"切换详细信息窗格", L"Toggle Details Pane"), L"details pane", L"Alt+Shift+P", [this]() { ToggleDetailsPane(); });
@@ -2839,6 +3256,7 @@ bool MainWindow::OpenCommandPalette(bool commandMode) {
         if (wsName && !wsName->empty()) SaveCurrentAsWorkspace(*wsName);
     });
     addCmd(Tr(L"打开设置...", L"Open Settings..."), L"settings preferences", L"", [this]() { OpenSettingsPage(); });
+    addCmd(Tr(L"退出 Etab", L"Exit Etab"), L"exit quit", L"Ctrl+Q", [this]() { RequestExitApplication(); });
 
     RECT winScreen{};
     GetWindowRect(m_hwnd, &winScreen);
@@ -2924,6 +3342,7 @@ bool MainWindow::HandleAppShortcut(const MSG& msg) {
     }
 
     if (ctrl && !alt) {
+        if (vk == 'Q' && !shift) { RequestExitApplication(); return true; }
         if (vk == 'T' && !shift) { OpenNewTab(nullptr, true); return true; }
         if (vk == 'T' && shift) { ReopenClosedTab(); return true; }
         if (vk == 'K' && shift) {
@@ -2969,6 +3388,13 @@ bool MainWindow::HandleAppShortcut(const MSG& msg) {
     if (alt && !ctrl) {
         if (vk == 'P' && !shift) { TogglePreviewPane(); return true; }
         if (vk == 'P' && shift) { ToggleDetailsPane(); return true; }
+        if (shift) {
+            if (vk == 'C') { TransferSelectedToOppositePane(false); return true; }
+            if (vk == 'M') { TransferSelectedToOppositePane(true); return true; }
+            if (vk == 'S') { SyncOppositePaneToActive(); return true; }
+            if (vk == 'X') { SwapPanesFolders(); return true; }
+            if (vk == 'O') { OpenSelectedOrCurrentInOppositePane(); return true; }
+        }
         if (!shift) {
             if (vk == 'D') { m_navBar.FocusAddressBar(); return true; }
             if (vk == VK_LEFT) { if (auto* t = ActiveTab()) t->GoBack(); return true; }
@@ -2987,6 +3413,11 @@ bool MainWindow::HandleAppShortcut(const MSG& msg) {
 }
 
 bool MainWindow::TranslateActiveViewAccelerator(MSG& msg) {
+    if (m_splitView && m_activePane == 1) {
+        if (const auto* left = PaneActiveTab(0); left && left->IsNavPaneHwnd(GetFocus())) {
+            return false;
+        }
+    }
     if (auto* active = ActiveTab()) {
         return active->TranslateAccelerator(&msg);
     }
@@ -3184,13 +3615,6 @@ LRESULT MainWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
         m_draggingSplitter = false;
         return 0;
 
-    case WM_SETTINGCHANGE:
-        if (lParam && _wcsicmp(reinterpret_cast<LPCWSTR>(lParam), L"ImmersiveColorSet") == 0 &&
-            m_config.theme_mode == ThemeMode::System) {
-            ApplyThemeFromConfig();
-        }
-        return 0;
-
     case WM_ACTIVATE: {
         const bool active = (LOWORD(wParam) != WA_INACTIVE);
         const HWND otherHwnd = reinterpret_cast<HWND>(lParam);
@@ -3242,6 +3666,8 @@ LRESULT MainWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
 
     case WM_DPICHANGED: {
         m_dpi = HIWORD(wParam);
+        m_bookmarkMenu.DismissAll();
+        m_backBuffer.Reset();
         UpdateWindowIcons();
         LOGFONTW lf{};
         lf.lfHeight = -MulDiv(9, static_cast<int>(m_dpi), 72);
@@ -3280,6 +3706,25 @@ LRESULT MainWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             KillTimer(m_hwnd, kSessionSaveTimerId);
             SaveSessionAsync();
             return 0;
+        }
+        if (wParam == kIdleHibernateTimerId) {
+            if (m_config.idle_tab_hibernate_seconds > 0) {
+                HibernateIdleTabs(static_cast<ULONGLONG>(m_config.idle_tab_hibernate_seconds) * 1000ULL);
+            }
+            return 0;
+        }
+        if (wParam == kTrayHibernateTimerId) {
+            KillTimer(m_hwnd, kTrayHibernateTimerId);
+            if (!IsWindowVisible(m_hwnd)) {
+                HibernateForTray();
+            }
+            return 0;
+        }
+        return DefWindowProcW(m_hwnd, msg, wParam, lParam);
+
+    case WM_DEVICECHANGE:
+        if (wParam == DBT_DEVICEREMOVECOMPLETE) {
+            ValidateTabsAndRecoverInvalidPaths();
         }
         return DefWindowProcW(m_hwnd, msg, wParam, lParam);
 
@@ -3336,6 +3781,20 @@ LRESULT MainWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
         }
         return 0;
 
+    case WM_APP_REDIRECT_NAV_TO_RIGHT: {
+        UniquePidl target = std::move(m_pendingRightNavPidl);
+        if (target && m_splitView) {
+            if (auto* right = PaneActiveTab(1)) {
+                if (!right->IsInitialized()) {
+                    right->EnsureInitialized(m_hwnd, ComputePaneViewBounds(1));
+                }
+                right->SetVisible(true);
+                right->NavigateToPidl(target.get());
+            }
+        }
+        return 0;
+    }
+
     case WM_APP_IPC_DISPATCH:
         m_ipcServer.ProcessPendingRequests();
         return 0;
@@ -3369,15 +3828,21 @@ LRESULT MainWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             m_bookmarkMenu.DismissAll();
             ShowWindow(m_hwnd, SW_HIDE);
             UpdateTrayPresence();
+            ArmTrayHibernateTimer();
             return 0;
         }
         KillTimer(m_hwnd, kSessionSaveTimerId);
+        KillTimer(m_hwnd, kIdleHibernateTimerId);
+        KillTimer(m_hwnd, kTrayHibernateTimerId);
         SaveSessionNow();
         DestroyWindow(m_hwnd);
         return 0;
 
     case WM_DESTROY:
         KillTimer(m_hwnd, kSessionSaveTimerId);
+        KillTimer(m_hwnd, kIdleHibernateTimerId);
+        KillTimer(m_hwnd, kTrayHibernateTimerId);
+        m_backBuffer.Reset();
         m_trayIcon.Hide();
         m_bookmarkMenu.DismissAll();
         m_quickSearch.Hide(false);

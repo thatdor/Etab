@@ -42,24 +42,6 @@ std::wstring Utf8ToWide(const std::string& utf8) {
     return wide;
 }
 
-const char* ThemeModeToStr(ThemeMode mode) noexcept {
-    switch (mode) {
-    case ThemeMode::Light:
-        return "light";
-    case ThemeMode::Dark:
-        return "dark";
-    case ThemeMode::System:
-    default:
-        return "system";
-    }
-}
-
-ThemeMode StrToThemeMode(const std::string& s) noexcept {
-    if (s == "light") return ThemeMode::Light;
-    if (s == "dark") return ThemeMode::Dark;
-    return ThemeMode::System;
-}
-
 const char* LanguageToStr(AppLanguage lang) noexcept {
     switch (lang) {
     case AppLanguage::ZhCn:
@@ -131,6 +113,12 @@ AppConfig LoadAppConfig(const std::filesystem::path& path) {
         if (auto it = j.find("max_live_tabs"); it != j.end() && it->is_number_integer()) {
             cfg.max_live_tabs = std::max(0, it->get<int>());
         }
+        if (auto it = j.find("idle_tab_hibernate_seconds"); it != j.end() && it->is_number_integer()) {
+            cfg.idle_tab_hibernate_seconds = std::clamp(it->get<int>(), 0, 86400);
+        }
+        if (auto it = j.find("tray_hibernate_delay_seconds"); it != j.end() && it->is_number_integer()) {
+            cfg.tray_hibernate_delay_seconds = std::clamp(it->get<int>(), -1, 3600);
+        }
         if (auto it = j.find("closed_tab_history_limit");
             it != j.end() && it->is_number_integer()) {
             cfg.closed_tab_history_limit = std::clamp(it->get<int>(), 0, 256);
@@ -166,9 +154,6 @@ AppConfig LoadAppConfig(const std::filesystem::path& path) {
         if (auto it = j.find("intercept_win_e"); it != j.end() && it->is_boolean()) {
             cfg.intercept_win_e = it->get<bool>();
         }
-        if (auto it = j.find("theme_mode"); it != j.end() && it->is_string()) {
-            cfg.theme_mode = StrToThemeMode(it->get<std::string>());
-        }
         if (auto it = j.find("language"); it != j.end() && it->is_string()) {
             cfg.language = StrToLanguage(it->get<std::string>());
         }
@@ -189,6 +174,12 @@ AppConfig LoadAppConfig(const std::filesystem::path& path) {
         }
         if (auto it = j.find("start_with_windows"); it != j.end() && it->is_boolean()) {
             cfg.start_with_windows = it->get<bool>();
+        }
+        if (auto it = j.find("activate_existing_tab_on_open"); it != j.end() && it->is_boolean()) {
+            cfg.activate_existing_tab_on_open = it->get<bool>();
+        }
+        if (auto it = j.find("auto_sync_active_workspace"); it != j.end() && it->is_boolean()) {
+            cfg.auto_sync_active_workspace = it->get<bool>();
         }
         if (auto it = j.find("address_aliases"); it != j.end() && it->is_object()) {
             for (const auto& [k, v] : it->items()) {
@@ -216,6 +207,8 @@ bool SaveAppConfigAtomic(const std::filesystem::path& path, const AppConfig& cfg
         {"default_path", WideToUtf8(cfg.default_path)},
         {"show_status_bar", cfg.show_status_bar},
         {"max_live_tabs", cfg.max_live_tabs},
+        {"idle_tab_hibernate_seconds", cfg.idle_tab_hibernate_seconds},
+        {"tray_hibernate_delay_seconds", cfg.tray_hibernate_delay_seconds},
         {"closed_tab_history_limit", cfg.closed_tab_history_limit},
         {"window_width", cfg.window_width},
         {"window_height", cfg.window_height},
@@ -227,7 +220,6 @@ bool SaveAppConfigAtomic(const std::filesystem::path& path, const AppConfig& cfg
         {"restore_last_session", cfg.restore_last_session},
         {"close_menu_on_middle_click", cfg.close_menu_on_middle_click},
         {"intercept_win_e", cfg.intercept_win_e},
-        {"theme_mode", ThemeModeToStr(cfg.theme_mode)},
         {"language", LanguageToStr(cfg.language)},
         {"show_nav_pane", cfg.show_nav_pane},
         {"show_preview_pane", cfg.show_preview_pane},
@@ -235,6 +227,8 @@ bool SaveAppConfigAtomic(const std::filesystem::path& path, const AppConfig& cfg
         {"close_to_tray", cfg.close_to_tray},
         {"close_last_tab_behavior", CloseLastTabToStr(cfg.close_last_tab_behavior)},
         {"start_with_windows", cfg.start_with_windows},
+        {"activate_existing_tab_on_open", cfg.activate_existing_tab_on_open},
+        {"auto_sync_active_workspace", cfg.auto_sync_active_workspace},
         {"address_aliases", std::move(aliasesJson)},
     };
     const std::string data = j.dump(2) + "\n";

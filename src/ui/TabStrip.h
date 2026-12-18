@@ -1,5 +1,7 @@
 #pragma once
 
+#include "ui/Theme.h"
+
 #include <windows.h>
 #include <oleidl.h>
 #include <wil/resource.h>
@@ -49,7 +51,6 @@ public:
     void Destroy();
     void SetBounds(int x, int y, int width, int height);
     void SetDpi(UINT dpi);
-    void SetDarkMode(bool dark);
     int PreferredHeight() const noexcept;
 
     void SetItems(std::vector<TabStripItem> items);
@@ -62,6 +63,7 @@ public:
     bool HasOverflow() const noexcept { return m_hasOverflow; }
     int ScrollOffsetPx() const noexcept { return m_scrollOffsetPx; }
     HWND Hwnd() const noexcept { return m_hwnd; }
+    void ReleaseBackBuffer() noexcept { m_backBuffer.Reset(); }
 
 private:
     class DropTarget;
@@ -93,6 +95,7 @@ private:
     void RecomputeLayouts();
     void EnsureActiveTabVisible();
     HitResult HitTest(POINT pt) const noexcept;
+    RECT RectForHit(const HitResult& hit) const noexcept;
     void UpdateTooltip(const HitResult& hit);
     void Paint(HDC hdc);
     void DrawCaptionGlyph(HDC hdc, HitZone zone, const RECT& rc, COLORREF color) const;
@@ -107,7 +110,6 @@ private:
     HWND m_hwnd = nullptr;
     HWND m_tooltipHwnd = nullptr;
     UINT m_dpi = 96;
-    bool m_darkMode = false;
     wil::unique_hfont m_font;
     wil::unique_hfont m_iconFont;
     TabStripCallbacks m_callbacks;
@@ -142,6 +144,7 @@ private:
     // External file drop target state
     DropTarget* m_dropTarget = nullptr;
     int m_fileDropTabIndex = -1;
+    GdiBackBuffer m_backBuffer;
 };
 
 }  // namespace etab

@@ -146,10 +146,8 @@ bool BookmarkPopupMenu::Create(HWND ownerHwnd,
                                const RECT* anchorRect,
                                UINT dpi,
                                std::vector<const BookmarkNode*> items,
-                               IconCache* iconCache,
-                               bool darkMode) {
+                               IconCache* iconCache) {
     m_dpi = dpi ? dpi : 96;
-    m_darkMode = darkMode;
     m_items = std::move(items);
     m_iconCache = iconCache;
 
@@ -186,6 +184,7 @@ void BookmarkPopupMenu::Destroy() {
     if (m_hwnd && IsWindow(m_hwnd)) {
         DestroyWindow(m_hwnd);
     }
+    m_backBuffer.Reset();
     m_hwnd = nullptr;
 }
 
@@ -263,24 +262,16 @@ void BookmarkPopupMenu::Paint(HDC hdc) {
         return;
     }
 
-    const ThemePalette& pal = GetThemePalette(m_darkMode);
+    const ThemePalette& pal = GetThemePalette();
 
-    HDC memDc = CreateCompatibleDC(hdc);
-    HBITMAP memBmp = CreateCompatibleBitmap(hdc, w, h);
-    HGDIOBJ oldBmp = SelectObject(memDc, memBmp);
+    HDC memDc = m_backBuffer.Begin(hdc, w, h);
+    if (!memDc) {
+        return;
+    }
     HGDIOBJ oldFont = m_font ? SelectObject(memDc, m_font.get()) : nullptr;
 
-    HBRUSH bgBrush = CreateSolidBrush(m_dropIntoEmpty ? pal.accentFill : pal.popupBg);
-    FillRect(memDc, &rc, bgBrush);
-    DeleteObject(bgBrush);
-
-    HPEN borderPen = CreatePen(PS_SOLID, 1, pal.popupBorder);
-    HGDIOBJ oldPen = SelectObject(memDc, borderPen);
-    HGDIOBJ oldBr = SelectObject(memDc, GetStockObject(NULL_BRUSH));
-    Rectangle(memDc, 0, 0, w, h);
-    SelectObject(memDc, oldBr);
-    SelectObject(memDc, oldPen);
-    DeleteObject(borderPen);
+    FillSolidRect(memDc, rc, m_dropIntoEmpty ? pal.accentFill : pal.popupBg);
+    FrameSolidRect(memDc, {0, 0, w, h}, pal.popupBorder);
 
     SetBkMode(memDc, TRANSPARENT);
 
@@ -298,13 +289,9 @@ void BookmarkPopupMenu::Paint(HDC hdc) {
             const bool isDropTargetRow = (static_cast<int>(i) == m_dropHighlightRow);
             const bool activeRow = (static_cast<int>(i) == m_hoverIndex || static_cast<int>(i) == m_openChildIndex);
             if (isDropTargetRow) {
-                HBRUSH hi = CreateSolidBrush(pal.accentFill);
-                FillRect(memDc, &ir, hi);
-                DeleteObject(hi);
+                FillSolidRect(memDc, ir, pal.accentFill);
             } else if (activeRow) {
-                HBRUSH hi = CreateSolidBrush(pal.rowSelectBg);
-                FillRect(memDc, &ir, hi);
-                DeleteObject(hi);
+                FillSolidRect(memDc, ir, pal.rowSelectBg);
             }
 
             HICON icon = nullptr;
@@ -343,21 +330,15 @@ void BookmarkPopupMenu::Paint(HDC hdc) {
     }
 
     if (m_dropLineY >= 0) {
-        HPEN insPen = CreatePen(PS_SOLID, std::max(2, Scale(2)), pal.dropTargetHighlight);
-        HGDIOBJ prevPen = SelectObject(memDc, insPen);
-        MoveToEx(memDc, Scale(6), m_dropLineY, nullptr);
-        LineTo(memDc, w - Scale(6), m_dropLineY);
-        SelectObject(memDc, prevPen);
-        DeleteObject(insPen);
+        const int lw = std::max(2, Scale(2));
+        RECT lineRc{Scale(6), m_dropLineY - lw / 2, w - Scale(6), m_dropLineY - lw / 2 + lw};
+        FillSolidRect(memDc, lineRc, pal.dropTargetHighlight);
     }
 
-    BitBlt(hdc, 0, 0, w, h, memDc, 0, 0, SRCCOPY);
+    m_backBuffer.End(hdc, 0, 0, w, h);
     if (oldFont) {
         SelectObject(memDc, oldFont);
     }
-    SelectObject(memDc, oldBmp);
-    DeleteObject(memBmp);
-    DeleteDC(memDc);
 }
 
 void BookmarkPopupMenu::TriggerItemLeftClick(size_t index) {
@@ -585,7 +566,7 @@ bool BookmarkMenuController::Show(HWND ownerHwnd,
 
     auto root = std::make_unique<BookmarkPopupMenu>(
         this, 0, std::move(parentFolderId), indexOffset);
-    if (!root->Create(ownerHwnd, screenPos, anchorRect, m_dpi, std::move(items), iconCache, m_darkMode)) {
+    if (!root->Create(ownerHwnd, screenPos, anchorRect, m_dpi, std::move(items), iconCache)) {
         return false;
     }
     m_menus.push_back(std::move(root));
@@ -626,7 +607,7 @@ void BookmarkMenuController::OpenSubmenu(size_t parentDepth,
 
     POINT pos{itemScreenRect.right - 2, itemScreenRect.top - 4};
     auto sub = std::make_unique<BookmarkPopupMenu>(this, parentDepth + 1, folderNode->id, 0);
-    if (sub->Create(m_ownerHwnd, pos, &itemScreenRect, m_dpi, std::move(childItems), m_iconCache, m_darkMode)) {
+    if (sub->Create(m_ownerHwnd, pos, &itemScreenRect, m_dpi, std::move(childItems), m_iconCache)) {
         m_menus.push_back(std::move(sub));
     }
 }
@@ -652,16 +633,6 @@ bool BookmarkMenuController::IsPointInAnyMenu(POINT screenPt) const noexcept {
         }
     }
     return false;
-}
-
-void BookmarkMenuController::SetDarkMode(bool dark) {
-    m_darkMode = dark;
-    for (auto& m : m_menus) {
-        if (m) {
-            m->m_darkMode = dark;
-            m->Repaint();
-        }
-    }
 }
 
 void BookmarkMenuController::ClearAllDragFeedback() {

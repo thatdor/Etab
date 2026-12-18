@@ -1,6 +1,7 @@
 #pragma once
 
 #include "search/PinyinIndex.h"
+#include "ui/Theme.h"
 
 #include <windows.h>
 #include <wil/resource.h>
@@ -39,8 +40,8 @@ public:
               std::vector<PaletteItem> commandItems,
               std::function<void(bool restoreFocus)> onDismissed);
     void Hide(bool restoreFocus = false);
+    void ReleaseBackBuffer() noexcept { m_backBuffer.Reset(); }
     void Reposition(const RECT& mainWindowScreenRect, UINT dpi);
-    void SetDarkMode(bool dark);
 
     bool IsOpen() const noexcept;
     HWND Hwnd() const noexcept { return m_hwnd; }
@@ -86,7 +87,6 @@ private:
     HWND m_hwnd = nullptr;
     HWND m_editHwnd = nullptr;
     UINT m_dpi = 96;
-    bool m_darkMode = false;
     RECT m_anchorScreenRect{};
 
     wil::unique_hfont m_font;
@@ -108,6 +108,7 @@ private:
     bool m_suppressDeactivate = false;
     bool m_updatingEdit = false;
     bool m_trackingMouse = false;
+    GdiBackBuffer m_backBuffer;
     std::function<void(bool)> m_onDismissed;
 };
 

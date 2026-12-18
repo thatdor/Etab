@@ -1,5 +1,7 @@
 #pragma once
 
+#include "ui/Theme.h"
+
 #include <windows.h>
 #include <wil/resource.h>
 
@@ -42,7 +44,6 @@ public:
     bool Create(HWND parentHwnd, UINT dpi, NavBarCallbacks callbacks);
     void SetBounds(int x, int y, int width, int height);
     void SetDpi(UINT dpi);
-    void SetDarkMode(bool dark);
     int PreferredHeight() const noexcept;
 
     void SetPath(std::wstring_view path, std::wstring_view displayTitle = {});
@@ -57,6 +58,7 @@ public:
 
     HWND Hwnd() const noexcept { return m_hwnd; }
     HWND AddressEditHwnd() const noexcept { return m_editHwnd; }
+    void ReleaseBackBuffer() noexcept { m_backBuffer.Reset(); }
 
 private:
     enum class ButtonId : int {
@@ -104,7 +106,6 @@ private:
     HWND m_editHwnd = nullptr;
     HWND m_tooltipHwnd = nullptr;
     UINT m_dpi = 96;
-    bool m_darkMode = false;
     wil::unique_hfont m_font;
     wil::unique_hfont m_iconFont;
     wil::unique_hfont m_smallIconFont;
@@ -136,6 +137,7 @@ private:
     int m_hoverSep = -1;
     bool m_hoverOverflowSeg = false;
     bool m_trackingMouse = false;
+    GdiBackBuffer m_backBuffer;
 };
 
 }  // namespace etab

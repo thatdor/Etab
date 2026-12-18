@@ -109,7 +109,9 @@ IFACEMETHODIMP ExplorerSite::GetPaneState(REFEXPLORERPANE ep, EXPLORERPANESTATE*
 IFACEMETHODIMP ExplorerSite::OnNavigationPending(PCIDLIST_ABSOLUTE pidlFolder) noexcept {
     if (m_host) {
         try {
-            m_host->OnNavigationPending(pidlFolder);
+            if (!m_host->OnNavigationPending(pidlFolder)) {
+                return E_ABORT;
+            }
         } catch (...) {
         }
     }

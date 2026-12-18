@@ -29,12 +29,14 @@ constexpr int kIdEditBmWidth = 2020;
 constexpr int kIdComboClipMode = 2021;
 constexpr int kIdEditMaxLive = 2022;
 constexpr int kIdEditDefaultPath = 2023;
-constexpr int kIdComboTheme = 2024;
 constexpr int kIdComboLang = 2025;
 constexpr int kIdComboCloseLastTab = 2026;
+constexpr int kIdEditIdleHibernate = 2027;
 constexpr int kIdChkTakeover = 2030;
 constexpr int kIdChkWinE = 2031;
 constexpr int kIdChkStartWithWin = 2032;
+constexpr int kIdChkActivateExisting = 2033;
+constexpr int kIdChkAutoSyncWs = 2034;
 
 struct SettingsState {
     AppConfig cfg;
@@ -57,11 +59,13 @@ struct SettingsState {
     HWND chkRestoreSession = nullptr;
     HWND chkCloseMidClick = nullptr;
     HWND chkCloseToTray = nullptr;
+    HWND chkActivateExisting = nullptr;
+    HWND chkAutoSyncWs = nullptr;
     HWND editBmWidth = nullptr;
     HWND comboClipMode = nullptr;
     HWND editMaxLive = nullptr;
+    HWND editIdleHibernate = nullptr;
     HWND editDefaultPath = nullptr;
-    HWND comboTheme = nullptr;
     HWND comboLang = nullptr;
     HWND comboCloseLastTab = nullptr;
     HWND chkTakeover = nullptr;
@@ -123,6 +127,8 @@ LRESULT CALLBACK SettingsDlgWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
             st->cfg.restore_last_session = isChecked(st->chkRestoreSession);
             st->cfg.close_menu_on_middle_click = isChecked(st->chkCloseMidClick);
             st->cfg.close_to_tray = isChecked(st->chkCloseToTray);
+            st->cfg.activate_existing_tab_on_open = isChecked(st->chkActivateExisting);
+            st->cfg.auto_sync_active_workspace = isChecked(st->chkAutoSyncWs);
 
             st->cfg.bookmark_max_width_dip = std::clamp(
                 ParseIntOr(GetCtrlText(st->editBmWidth), st->cfg.bookmark_max_width_dip),
@@ -133,13 +139,6 @@ LRESULT CALLBACK SettingsDlgWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
                                         ? SendMessageW(st->comboClipMode, CB_GETCURSEL, 0, 0)
                                         : 0;
             st->cfg.bookmark_clip_mode = (clipSel == 1) ? BookmarkClipMode::Right : BookmarkClipMode::Left;
-
-            const LRESULT themeSel = st->comboTheme
-                                         ? SendMessageW(st->comboTheme, CB_GETCURSEL, 0, 0)
-                                         : 0;
-            if (themeSel == 1) st->cfg.theme_mode = ThemeMode::Light;
-            else if (themeSel == 2) st->cfg.theme_mode = ThemeMode::Dark;
-            else st->cfg.theme_mode = ThemeMode::System;
 
             const LRESULT langSel = st->comboLang
                                         ? SendMessageW(st->comboLang, CB_GETCURSEL, 0, 0)
@@ -158,6 +157,10 @@ LRESULT CALLBACK SettingsDlgWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
             st->cfg.max_live_tabs = std::max(
                 0,
                 ParseIntOr(GetCtrlText(st->editMaxLive), st->cfg.max_live_tabs));
+            st->cfg.idle_tab_hibernate_seconds = std::clamp(
+                ParseIntOr(GetCtrlText(st->editIdleHibernate), st->cfg.idle_tab_hibernate_seconds),
+                0,
+                86400);
             st->cfg.default_path = GetCtrlText(st->editDefaultPath);
 
             st->folderTakeover = isChecked(st->chkTakeover);
@@ -236,7 +239,7 @@ std::optional<SettingsDialogResult> ShowSettingsDialog(
     st.font.reset(CreateFontIndirectW(&lf));
 
     const int clientW = ScaleDip(520, st.dpi);
-    const int clientH = ScaleDip(590, st.dpi);
+    const int clientH = ScaleDip(648, st.dpi);
     const DWORD style = WS_POPUP | WS_CAPTION | WS_SYSMENU;
     const DWORD exStyle = WS_EX_DLGMODALFRAME;
 
@@ -270,7 +273,6 @@ std::optional<SettingsDialogResult> ShowSettingsDialog(
     if (!dlg) {
         return std::nullopt;
     }
-    ApplyWindowDarkMode(dlg, ResolveDarkMode(currentConfig.theme_mode));
 
     auto makeCtrl = [&](const wchar_t* cls,
                         const wchar_t* text,
@@ -342,6 +344,10 @@ std::optional<SettingsDialogResult> ShowSettingsDialog(
     st.chkRestoreSession = addCheck(Tr(L"启动时自动恢复上次会话", L"Restore last session on startup"), kIdChkRestoreSession, st.cfg.restore_last_session);
     st.chkCloseMidClick = addCheck(Tr(L"中键点击嵌套书签后自动关闭菜单", L"Close bookmark menu after middle-click"), kIdChkCloseMidClick, st.cfg.close_menu_on_middle_click);
     st.chkCloseToTray = addCheck(Tr(L"关闭主窗口时最小化到系统托盘", L"Minimize to system tray on close"), kIdChkCloseToTray, st.cfg.close_to_tray);
+    st.chkActivateExisting = addCheck(Tr(L"外部打开已存在路径时直接激活原标签 (避免重复标签)", L"Activate existing tab if path already open"),
+                                      kIdChkActivateExisting, st.cfg.activate_existing_tab_on_open);
+    st.chkAutoSyncWs = addCheck(Tr(L"切换工作区后自动同步修改到该工作区", L"Auto-sync changes into active workspace"),
+                                kIdChkAutoSyncWs, st.cfg.auto_sync_active_workspace);
 
     yPos += ScaleDip(4, st.dpi);
 
@@ -352,18 +358,6 @@ std::optional<SettingsDialogResult> ShowSettingsDialog(
         yPos += editH + ScaleDip(6, st.dpi);
         return cb;
     };
-
-    // Theme mode
-    st.comboTheme = addComboRow(Tr(L"外观主题：", L"Theme Mode:"), kIdComboTheme);
-    if (st.comboTheme) {
-        SendMessageW(st.comboTheme, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(Tr(L"跟随系统", L"System")));
-        SendMessageW(st.comboTheme, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(Tr(L"浅色模式", L"Light")));
-        SendMessageW(st.comboTheme, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(Tr(L"深色模式", L"Dark")));
-        int sel = 0;
-        if (st.cfg.theme_mode == ThemeMode::Light) sel = 1;
-        else if (st.cfg.theme_mode == ThemeMode::Dark) sel = 2;
-        SendMessageW(st.comboTheme, CB_SETCURSEL, sel, 0);
-    }
 
     // Language
     st.comboLang = addComboRow(Tr(L"界面语言：", L"Language:"), kIdComboLang);
@@ -429,6 +423,21 @@ std::optional<SettingsDialogResult> ShowSettingsDialog(
         ctrlW,
         editH,
         kIdEditMaxLive);
+    yPos += editH + ScaleDip(6, st.dpi);
+
+    // Idle hibernate seconds
+    makeCtrl(L"STATIC", Tr(L"后台闲置自动休眠秒数 (0=关闭)：", L"Idle tab auto-hibernate sec (0=off):"),
+             SS_CENTERIMAGE, 0, pad, yPos, labelW, editH, 0);
+    st.editIdleHibernate = makeCtrl(
+        L"EDIT",
+        std::to_wstring(st.cfg.idle_tab_hibernate_seconds).c_str(),
+        WS_TABSTOP | ES_NUMBER | ES_AUTOHSCROLL,
+        WS_EX_CLIENTEDGE,
+        pad + labelW + ScaleDip(8, st.dpi),
+        yPos,
+        ctrlW,
+        editH,
+        kIdEditIdleHibernate);
     yPos += editH + ScaleDip(6, st.dpi);
 
     // Default path

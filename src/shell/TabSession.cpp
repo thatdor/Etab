@@ -183,14 +183,34 @@ bool TabSession::EnsureInitialized(HWND parentHwnd, const RECT& bounds) {
         fallbackPidl = GetKnownFolderPidl(FOLDERID_ComputerFolder);
         target = fallbackPidl.get();
     }
+    if (!m_savedSelectedFilePath.empty() && m_pendingSelectFilePath.empty()) {
+        m_pendingSelectFilePath = std::move(m_savedSelectedFilePath);
+        m_pendingSelectRetries = 0;
+        m_pendingSelectEdit = false;
+    }
+    m_savedSelectedFilePath.clear();
     if (target) {
-        m_browser->BrowseToIDList(target, SBSP_ABSOLUTE);
+        BrowseToIdListProgrammatic(target, SBSP_ABSOLUTE);
     }
 
     return true;
 }
 
 void TabSession::Hibernate() {
+    if (m_initialized) {
+        std::wstring saved;
+        const auto selPaths = SelectedItemPaths();
+        if (!selPaths.empty()) {
+            saved = selPaths.front();
+        } else {
+            const std::wstring name = SelectedItemName();
+            const std::wstring fsDir = CurrentFileSystemPath();
+            if (!name.empty() && !fsDir.empty()) {
+                saved = (std::filesystem::path(fsDir) / name).wstring();
+            }
+        }
+        m_savedSelectedFilePath = std::move(saved);
+    }
     Destroy();
 }
 
@@ -281,6 +301,7 @@ bool TabSession::NavigateToPidl(PCIDLIST_ABSOLUTE pidl) {
     if (!pidl) {
         return false;
     }
+    m_savedSelectedFilePath.clear();
     if (!m_initialized) {
         m_currentPidl = ClonePidl(pidl);
         RefreshMetadataFromPidl(m_currentPidl.get());
@@ -289,11 +310,12 @@ bool TabSession::NavigateToPidl(PCIDLIST_ABSOLUTE pidl) {
         }
         return true;
     }
-    return SUCCEEDED(m_browser->BrowseToIDList(pidl, SBSP_ABSOLUTE));
+    return SUCCEEDED(BrowseToIdListProgrammatic(pidl, SBSP_ABSOLUTE));
 }
 
 bool TabSession::NavigateToPath(std::wstring_view path) {
     ClearPendingSelection();
+    m_savedSelectedFilePath.clear();
     UniquePidl pidl = ParsePathToPidl(path);
     if (!pidl) {
         return false;
@@ -452,7 +474,7 @@ bool TabSession::NavigateToHistoryIndexWithOp(size_t index, PendingHistoryOp op)
 
     m_pendingHistoryOp = op;
     m_pendingHistoryTarget = static_cast<int>(index);
-    if (FAILED(m_browser->BrowseToIDList(m_history[index].pidl.get(), SBSP_ABSOLUTE))) {
+    if (FAILED(BrowseToIdListProgrammatic(m_history[index].pidl.get(), SBSP_ABSOLUTE))) {
         m_pendingHistoryOp = PendingHistoryOp::Normal;
         m_pendingHistoryTarget = -1;
         return false;
@@ -521,7 +543,7 @@ bool TabSession::GoBack() {
     if (CanGoBack()) {
         return NavigateToHistoryIndexWithOp(static_cast<size_t>(m_historyIndex - 1), PendingHistoryOp::Back);
     }
-    return SUCCEEDED(m_browser->BrowseToIDList(nullptr, SBSP_NAVIGATEBACK));
+    return SUCCEEDED(BrowseToIdListProgrammatic(nullptr, SBSP_NAVIGATEBACK));
 }
 
 bool TabSession::GoForward() {
@@ -538,7 +560,7 @@ bool TabSession::GoUp() {
     if (!m_browser) {
         return false;
     }
-    if (SUCCEEDED(m_browser->BrowseToIDList(nullptr, SBSP_PARENT))) {
+    if (SUCCEEDED(BrowseToIdListProgrammatic(nullptr, SBSP_PARENT))) {
         return true;
     }
     // Fallback for namespaces where SBSP_PARENT fails (e.g. certain virtual/drive transitions):
@@ -547,7 +569,7 @@ bool TabSession::GoUp() {
         UniquePidl parentPidl = ClonePidl(m_currentPidl.get());
         if (parentPidl && ILRemoveLastID(parentPidl.get()) &&
             !ILIsEqual(parentPidl.get(), m_currentPidl.get())) {
-            return SUCCEEDED(m_browser->BrowseToIDList(parentPidl.get(), SBSP_ABSOLUTE));
+            return SUCCEEDED(BrowseToIdListProgrammatic(parentPidl.get(), SBSP_ABSOLUTE));
         }
     }
     return false;
@@ -589,7 +611,24 @@ bool TabSession::TranslateAccelerator(MSG* pMsg) {
     return shellView->TranslateAccelerator(pMsg) == S_OK;
 }
 
-void TabSession::OnNavigationPending(PCIDLIST_ABSOLUTE /*pidl*/) {}
+HRESULT TabSession::BrowseToIdListProgrammatic(PCUIDLIST_RELATIVE pidl, UINT flags) {
+    if (!m_browser) {
+        return E_FAIL;
+    }
+    ++m_programmaticNavDepth;
+    const HRESULT hr = m_browser->BrowseToIDList(pidl, flags);
+    --m_programmaticNavDepth;
+    return hr;
+}
+
+bool TabSession::OnNavigationPending(PCIDLIST_ABSOLUTE pidl) {
+    if (m_programmaticNavDepth == 0 && m_onNavigationPending && pidl) {
+        if (!m_onNavigationPending(*this, pidl)) {
+            return false;
+        }
+    }
+    return true;
+}
 
 void TabSession::OnViewCreated(IShellView* /*view*/) {}
 
@@ -850,9 +889,11 @@ std::vector<ViewItemEntry> TabSession::EnumerateCurrentViewItems(size_t maxItems
         if (SUCCEEDED(item->GetAttributes(SFGAO_FOLDER | SFGAO_STREAM, &attrs))) {
             entry.isFolder = ((attrs & SFGAO_FOLDER) != 0) && ((attrs & SFGAO_STREAM) == 0);
         }
-        PIDLIST_ABSOLUTE rawPidl = nullptr;
-        if (SUCCEEDED(SHGetIDListFromObject(item.get(), &rawPidl)) && rawPidl) {
-            entry.absolutePidl.reset(rawPidl);
+        if (entry.fullPath.empty()) {
+            PIDLIST_ABSOLUTE rawPidl = nullptr;
+            if (SUCCEEDED(SHGetIDListFromObject(item.get(), &rawPidl)) && rawPidl) {
+                entry.absolutePidl.reset(rawPidl);
+            }
         }
         result.push_back(std::move(entry));
     }
@@ -955,6 +996,28 @@ bool TabSession::IsFileViewFocused() const {
         }
     }
     return true;
+}
+
+bool TabSession::IsNavPaneHwnd(HWND hwnd) const {
+    if (!m_initialized || !m_containerHwnd || !hwnd || !IsWindow(m_containerHwnd)) {
+        return false;
+    }
+    if (hwnd != m_containerHwnd && !IsChild(m_containerHwnd, hwnd)) {
+        return false;
+    }
+    HWND cur = hwnd;
+    while (cur && cur != m_containerHwnd) {
+        wchar_t cls[64]{};
+        if (GetClassNameW(cur, cls, static_cast<int>(std::size(cls))) > 0) {
+            if (_wcsicmp(cls, L"SysTreeView32") == 0 ||
+                _wcsicmp(cls, L"NamespaceTreeControl") == 0 ||
+                _wcsicmp(cls, L"ProperTreeHost") == 0) {
+                return true;
+            }
+        }
+        cur = GetParent(cur);
+    }
+    return false;
 }
 
 HICON TabSession::Icon() const {
