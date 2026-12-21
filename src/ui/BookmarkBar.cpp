@@ -24,10 +24,6 @@ constexpr int kPadLeftDip = 6;
 constexpr int kIconSizeDip = 16;
 constexpr int kIconTextGapDip = 5;
 constexpr int kBookmarkRightPadDip = 8;
-constexpr int kFolderRightMarginDip = 4;
-constexpr int kFolderArrowWidthDip = 10;
-constexpr int kFolderTextArrowGapDip = 5;
-constexpr int kFolderRightPadDip = kFolderTextArrowGapDip + kFolderArrowWidthDip + kFolderRightMarginDip;
 constexpr int kTextSafetyDip = 3;
 constexpr UINT kMsgIconReady = WM_APP + 22;
 
@@ -94,9 +90,14 @@ public:
                                 if (m_firstDragPath.empty()) {
                                     m_firstDragPath = p;
                                 }
-                                const DWORD attrs = GetFileAttributesW(p.c_str());
-                                if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0) {
-                                    m_dragAllDirs = false;
+                                if (m_dragAllDirs) {
+                                    const DWORD attrs = GetFileAttributesW(p.c_str());
+                                    if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+                                        m_dragAllDirs = false;
+                                    }
+                                }
+                                if (!m_dragAllDirs && !m_firstDragPath.empty()) {
+                                    break;
                                 }
                             }
                         }
@@ -111,8 +112,9 @@ public:
 
     IFACEMETHODIMP DragOver(DWORD grfKeyState, POINTL pt, DWORD* pdwEffect) noexcept override {
         if (!pdwEffect) return E_POINTER;
+        const DWORD allowed = *pdwEffect;
+        *pdwEffect = DROPEFFECT_NONE;
         if (!m_canAccept || !m_owner) {
-            *pdwEffect = DROPEFFECT_NONE;
             return S_OK;
         }
 
@@ -121,16 +123,23 @@ public:
             const std::string targetBmId = m_owner->FindFileDropBookmarkTarget(POINT{pt.x, pt.y}, !m_dragAllDirs);
             if (!targetBmId.empty()) {
                 m_owner->UpdateFileTransferFeedback(targetBmId);
+                bool wantMove = false;
                 if (grfKeyState & MK_CONTROL) {
-                    *pdwEffect = DROPEFFECT_COPY;
+                    wantMove = false;
                 } else if (grfKeyState & MK_SHIFT) {
-                    *pdwEffect = DROPEFFECT_MOVE;
+                    wantMove = true;
                 } else {
                     const BookmarkNode* node = m_owner->m_model ? m_owner->m_model->FindNode(targetBmId) : nullptr;
-                    const bool sameVol = (node && !m_firstDragPath.empty())
-                                             ? AreOnSameVolume(m_firstDragPath, node->path)
-                                             : false;
-                    *pdwEffect = sameVol ? DROPEFFECT_MOVE : DROPEFFECT_COPY;
+                    wantMove = (node && !m_firstDragPath.empty())
+                                   ? AreOnSameVolume(m_firstDragPath, node->path)
+                                   : false;
+                }
+                if (wantMove && (allowed & DROPEFFECT_MOVE)) {
+                    *pdwEffect = DROPEFFECT_MOVE;
+                } else if (allowed & DROPEFFECT_COPY) {
+                    *pdwEffect = DROPEFFECT_COPY;
+                } else if (allowed & DROPEFFECT_MOVE) {
+                    *pdwEffect = DROPEFFECT_MOVE;
                 }
                 return S_OK;
             }
@@ -138,11 +147,10 @@ public:
 
         if (!m_dragAllDirs) {
             m_owner->ClearDropFeedback();
-            *pdwEffect = DROPEFFECT_NONE;
             return S_OK;
         }
 
-        *pdwEffect = DROPEFFECT_LINK;
+        *pdwEffect = (allowed & DROPEFFECT_LINK) ? DROPEFFECT_LINK : DROPEFFECT_NONE;
         m_owner->UpdateDropFeedback(POINT{pt.x, pt.y});
         return S_OK;
     }
@@ -159,6 +167,7 @@ public:
 
     IFACEMETHODIMP Drop(IDataObject* pDataObj, DWORD grfKeyState, POINTL pt, DWORD* pdwEffect) noexcept override {
         if (!pdwEffect) return E_POINTER;
+        const DWORD allowed = *pdwEffect;
         *pdwEffect = DROPEFFECT_NONE;
         if (!m_owner || !pDataObj) {
             return S_OK;
@@ -191,17 +200,27 @@ public:
                                 }
                             }
                             if (!files.empty()) {
-                                bool isMove = false;
+                                bool wantMove = false;
                                 if (grfKeyState & MK_CONTROL) {
-                                    isMove = false;
+                                    wantMove = false;
                                 } else if (grfKeyState & MK_SHIFT) {
-                                    isMove = true;
+                                    wantMove = true;
                                 } else {
-                                    isMove = AreOnSameVolume(files.front(), node->path);
+                                    wantMove = AreOnSameVolume(files.front(), node->path);
                                 }
-                                *pdwEffect = isMove ? DROPEFFECT_MOVE : DROPEFFECT_COPY;
+                                DWORD effect = DROPEFFECT_NONE;
+                                if (wantMove && (allowed & DROPEFFECT_MOVE)) {
+                                    effect = DROPEFFECT_MOVE;
+                                } else if (allowed & DROPEFFECT_COPY) {
+                                    effect = DROPEFFECT_COPY;
+                                } else if (allowed & DROPEFFECT_MOVE) {
+                                    effect = DROPEFFECT_MOVE;
+                                }
+                                *pdwEffect = effect;
                                 m_owner->ClearDropFeedback();
-                                m_owner->m_callbacks.onDropFilesOnBookmark(node->path, files, isMove);
+                                if (effect != DROPEFFECT_NONE) {
+                                    m_owner->m_callbacks.onDropFilesOnBookmark(node->path, files, effect == DROPEFFECT_MOVE);
+                                }
                             }
                         }
                     } else if (m_owner->HandleDropFiles(hDrop, POINT{pt.x, pt.y})) {
@@ -477,8 +496,7 @@ void BookmarkBar::RecomputeLayouts() {
             textW = tr.right - tr.left;
         }
         const int leftChrome = Scale(kPadLeftDip + kIconSizeDip + kIconTextGapDip);
-        const int rightChrome =
-            (node.type == BookmarkNodeType::Folder) ? Scale(kFolderRightPadDip) : Scale(kBookmarkRightPadDip);
+        const int rightChrome = Scale(kBookmarkRightPadDip);
         const int minBtnW = std::min(Scale(44), maxBtnW);
         const int btnW = std::clamp(leftChrome + textW + Scale(kTextSafetyDip) + rightChrome, minBtnW, maxBtnW);
         const bool isLast = (i + 1 == roots.size());
@@ -494,6 +512,11 @@ void BookmarkBar::RecomputeLayouts() {
                 m_hasOverflow = true;
                 break;
             }
+        }
+
+        if (limit <= curX + Scale(24)) {
+            m_hasOverflow = true;
+            break;
         }
 
         m_layouts.push_back(ButtonLayout{
@@ -587,24 +610,20 @@ void BookmarkBar::Paint(HDC hdc) {
                 FillSolidRect(memDc, lay.rect, pal.btnHoverBg);
             }
 
-            HICON icon = nullptr;
-            if (m_iconCache) {
-                if (node.type == BookmarkNodeType::Folder) {
-                    icon = m_iconCache->GetFolderIcon();
-                } else {
-                    icon = m_iconCache->GetIconOrRequest(node.path, m_hwnd, kMsgIconReady);
+            const int iy = lay.rect.top + ((lay.rect.bottom - lay.rect.top) - iconSize) / 2;
+            const RECT iconRc{lay.rect.left + Scale(kPadLeftDip), iy,
+                              lay.rect.left + Scale(kPadLeftDip) + iconSize, iy + iconSize};
+            if (node.type == BookmarkNodeType::Folder) {
+                HICON icon = m_iconCache ? m_iconCache->GetFolderIcon() : nullptr;
+                if (icon) {
+                    DrawIconEx(memDc, iconRc.left, iconRc.top, icon, iconSize, iconSize, 0, nullptr, DI_NORMAL);
                 }
+            } else {
+                DrawBookmarkRibbonIcon(memDc, iconRc, pal.accent, pal.accentFill);
             }
 
-            int textLeft = lay.rect.left + Scale(kPadLeftDip);
-            if (icon) {
-                const int iy = lay.rect.top + ((lay.rect.bottom - lay.rect.top) - iconSize) / 2;
-                DrawIconEx(memDc, textLeft, iy, icon, iconSize, iconSize, 0, nullptr, DI_NORMAL);
-                textLeft += iconSize + Scale(kIconTextGapDip);
-            }
-
-            const int rightPad =
-                (node.type == BookmarkNodeType::Folder) ? Scale(kFolderRightPadDip) : Scale(kBookmarkRightPadDip);
+            const int textLeft = iconRc.right + Scale(kIconTextGapDip);
+            const int rightPad = Scale(kBookmarkRightPadDip);
             RECT tr{textLeft, lay.rect.top, lay.rect.right - rightPad, lay.rect.bottom};
             SetTextColor(memDc, pal.textPrimary);
             const std::wstring& label = node.title.empty() ? node.path : node.title;
@@ -634,32 +653,6 @@ void BookmarkBar::Paint(HDC hdc) {
                     &drawRc,
                     DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
                 RestoreDC(memDc, savedDc);
-            }
-
-            if (node.type == BookmarkNodeType::Folder) {
-                RECT ar{
-                    lay.rect.right - Scale(kFolderRightMarginDip + kFolderArrowWidthDip),
-                    lay.rect.top,
-                    lay.rect.right - Scale(kFolderRightMarginDip),
-                    lay.rect.bottom};
-                const int cx = (ar.left + ar.right) / 2;
-                const int cy = (ar.top + ar.bottom) / 2;
-                const int hw = std::max(2, Scale(3));
-                const int hh = std::max(1, Scale(2));
-                const POINT tri[3] = {
-                    {cx - hw, cy - hh + 1},
-                    {cx + hw, cy - hh + 1},
-                    {cx, cy + hh},
-                };
-                HGDIOBJ prevTriBr = SelectObject(memDc, GetStockObject(DC_BRUSH));
-                HGDIOBJ prevTriPen = SelectObject(memDc, GetStockObject(DC_PEN));
-                const COLORREF prevBrCol = SetDCBrushColor(memDc, pal.textSecondary);
-                const COLORREF prevPenCol = SetDCPenColor(memDc, pal.textSecondary);
-                Polygon(memDc, tri, 3);
-                if (prevBrCol != CLR_INVALID) SetDCBrushColor(memDc, prevBrCol);
-                if (prevPenCol != CLR_INVALID) SetDCPenColor(memDc, prevPenCol);
-                SelectObject(memDc, prevTriPen);
-                SelectObject(memDc, prevTriBr);
             }
         }
     }
@@ -694,7 +687,7 @@ void BookmarkBar::UpdateTooltip(const HitResult& hit) {
         const auto& node = m_model->Roots()[hit.rootIndex];
         tip = (node.type == BookmarkNodeType::Bookmark) ? node.path : node.title;
     } else if (hit.kind == HitKind::Overflow) {
-        tip = L"更多书签";
+        tip = Tr(L"更多书签", L"More Bookmarks");
     }
 
     if (tip == m_lastTooltipText) {
@@ -702,6 +695,7 @@ void BookmarkBar::UpdateTooltip(const HitResult& hit) {
     }
     m_lastTooltipText = std::move(tip);
 
+    SendMessageW(m_tooltipHwnd, TTM_POP, 0, 0);
     TOOLINFOW ti{};
     ti.cbSize = sizeof(ti);
     ti.hwnd = m_hwnd;
@@ -849,7 +843,9 @@ void BookmarkBar::ShowNodeContextMenu(const std::string& nodeId,
     if (!m_model) {
         return;
     }
-    const BookmarkNode* node = nodeId.empty() ? nullptr : m_model->FindNode(nodeId);
+    const std::string safeNodeId(nodeId);
+    const std::string safeParentId(parentFolderId);
+    const BookmarkNode* node = safeNodeId.empty() ? nullptr : m_model->FindNode(safeNodeId);
 
     HMENU menu = CreatePopupMenu();
     if (!menu) {
@@ -857,21 +853,21 @@ void BookmarkBar::ShowNodeContextMenu(const std::string& nodeId,
     }
 
     if (node && node->type == BookmarkNodeType::Bookmark) {
-        AppendMenuW(menu, MF_STRING, kCmdOpenNewTab, L"在新标签打开");
+        AppendMenuW(menu, MF_STRING, kCmdOpenNewTab, Tr(L"在新标签打开", L"Open in New Tab"));
         AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     }
-    AppendMenuW(menu, MF_STRING, kCmdAddCurrent, L"添加当前文件夹");
-    AppendMenuW(menu, MF_STRING, kCmdNewFolder, L"新建文件夹");
+    AppendMenuW(menu, MF_STRING, kCmdAddCurrent, Tr(L"添加当前文件夹", L"Add Current Folder"));
+    AppendMenuW(menu, MF_STRING, kCmdNewFolder, Tr(L"新建文件夹", L"New Folder"));
     if (node) {
         AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
         if (node->type == BookmarkNodeType::Bookmark) {
-            AppendMenuW(menu, MF_STRING, kCmdEdit, L"编辑书签...");
+            AppendMenuW(menu, MF_STRING, kCmdEdit, Tr(L"编辑书签...", L"Edit Bookmark..."));
         }
-        AppendMenuW(menu, MF_STRING, kCmdRename, L"重命名...");
-        AppendMenuW(menu, MF_STRING, kCmdDelete, L"删除");
+        AppendMenuW(menu, MF_STRING, kCmdRename, Tr(L"重命名...", L"Rename..."));
+        AppendMenuW(menu, MF_STRING, kCmdDelete, Tr(L"删除", L"Delete"));
     }
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(menu, MF_STRING, kCmdHideBar, L"隐藏书签栏");
+    AppendMenuW(menu, MF_STRING, kCmdHideBar, Tr(L"隐藏书签栏", L"Hide Bookmark Bar"));
 
     HWND owner = GetParent(m_hwnd);
     const UINT cmd = TrackPopupMenu(
@@ -884,7 +880,8 @@ void BookmarkBar::ShowNodeContextMenu(const std::string& nodeId,
         nullptr);
     DestroyMenu(menu);
 
-    std::string targetFolderId = parentFolderId;
+    node = safeNodeId.empty() ? nullptr : m_model->FindNode(safeNodeId);
+    std::string targetFolderId = safeParentId;
     if (node && node->type == BookmarkNodeType::Folder) {
         targetFolderId = node->id;
     }
@@ -907,7 +904,11 @@ void BookmarkBar::ShowNodeContextMenu(const std::string& nodeId,
         break;
 
     case kCmdNewFolder: {
-        auto name = ShowTextInputDialog(owner, L"新建书签文件夹", L"文件夹名称：", L"新建文件夹");
+        auto name = ShowTextInputDialog(
+            owner,
+            Tr(L"新建书签文件夹", L"New Bookmark Folder"),
+            Tr(L"文件夹名称：", L"Folder name:"),
+            Tr(L"新建文件夹", L"New Folder"));
         if (name && !name->empty()) {
             m_model->AddFolder(targetFolderId, -1, *name);
             OnBookmarkMutated();
@@ -917,9 +918,11 @@ void BookmarkBar::ShowNodeContextMenu(const std::string& nodeId,
 
     case kCmdEdit:
         if (node && node->type == BookmarkNodeType::Bookmark) {
-            auto edited = ShowBookmarkEditDialog(owner, L"编辑书签", node->title, node->path);
-            if (edited && !edited->first.empty() && !edited->second.empty()) {
-                m_model->UpdateBookmark(node->id, edited->first, edited->second);
+            auto edited = ShowBookmarkEditDialog(
+                owner, Tr(L"编辑书签", L"Edit Bookmark"), node->title, node->path);
+            if (edited && !edited->first.empty() && !edited->second.empty() &&
+                m_model->FindNode(safeNodeId) != nullptr) {
+                m_model->UpdateBookmark(safeNodeId, edited->first, edited->second);
                 OnBookmarkMutated();
             }
         }
@@ -927,9 +930,11 @@ void BookmarkBar::ShowNodeContextMenu(const std::string& nodeId,
 
     case kCmdRename:
         if (node) {
-            auto renamed = ShowTextInputDialog(owner, L"重命名", L"新名称：", node->title);
-            if (renamed && !renamed->empty()) {
-                m_model->RenameNode(node->id, *renamed);
+            auto renamed = ShowTextInputDialog(
+                owner, Tr(L"重命名", L"Rename"), Tr(L"新名称：", L"New name:"), node->title);
+            if (renamed && !renamed->empty() &&
+                m_model->FindNode(safeNodeId) != nullptr) {
+                m_model->RenameNode(safeNodeId, *renamed);
                 OnBookmarkMutated();
             }
         }
@@ -937,7 +942,7 @@ void BookmarkBar::ShowNodeContextMenu(const std::string& nodeId,
 
     case kCmdDelete:
         if (node) {
-            m_model->DeleteNode(node->id);
+            m_model->DeleteNode(safeNodeId);
             OnBookmarkMutated();
         }
         break;

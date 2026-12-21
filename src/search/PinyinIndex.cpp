@@ -73,31 +73,44 @@ struct SupplementalCharPinyin {
 };
 
 constexpr SupplementalCharPinyin kSupplementalPinyin[] = {
-    {L'〇', "ling"}, {L'嗯', "en"}, {L'啰', "luo"}, {L'嗨', "hai"}, {L'哒', "da"},
-    {L'嘛', "ma"}, {L'喵', "miao"}, {L'噗', "pu"}, {L'撸', "lu"}, {L'怡', "yi"},
-    {L'悦', "yue"}, {L'悠', "you"}, {L'晏', "yan"}, {L'晟', "sheng"}, {L'晖', "hui"},
-    {L'旻', "min"}, {L'昊', "hao"}, {L'昱', "yu"}, {L'曦', "xi"}, {L'曜', "yao"},
-    {L'桦', "hua"}, {L'楠', "nan"}, {L'桢', "zhen"}, {L'梓', "zi"}, {L'岚', "lan"},
+    {L'〇', "ling"}, {L'哒', "da"}, {L'啰', "luo"}, {L'喵', "miao"}, {L'嗨', "hai"},
+    {L'嗯', "en"}, {L'嘛', "ma"}, {L'噗', "pu"}, {L'垚', "yao"}, {L'奕', "yi"},
+    {L'婷', "ting"}, {L'宸', "chen"}, {L'岚', "lan"}, {L'怡', "yi"}, {L'悠', "you"},
+    {L'悦', "yue"}, {L'撸', "lu"}, {L'旻', "min"}, {L'昊', "hao"}, {L'昱', "yu"},
+    {L'晏', "yan"}, {L'晖', "hui"}, {L'晟', "sheng"}, {L'曜', "yao"}, {L'曦', "xi"},
+    {L'桢', "zhen"}, {L'桦', "hua"}, {L'梓', "zi"}, {L'楠', "nan"}, {L'歆', "xin"},
     {L'汐', "xi"}, {L'沐', "mu"}, {L'沛', "pei"}, {L'泽', "ze"}, {L'涵', "han"},
-    {L'渲', "xuan"}, {L'湛', "zhan"}, {L'澈', "che"}, {L'瀚', "han"}, {L'潇', "xiao"},
-    {L'灏', "hao"}, {L'淼', "miao"}, {L'炫', "xuan"}, {L'烁', "shuo"}, {L'烨', "ye"},
-    {L'熠', "yi"}, {L'熙', "xi"}, {L'煜', "yu"}, {L'煊', "xuan"}, {L'焱', "yan"},
-    {L'炖', "dun"}, {L'焖', "men"}, {L'焗', "ju"}, {L'煲', "bao"}, {L'垚', "yao"},
-    {L'琪', "qi"}, {L'琦', "qi"}, {L'珺', "jun"}, {L'琛', "chen"}, {L'瑛', "ying"},
-    {L'瑞', "rui"}, {L'瑜', "yu"}, {L'瑶', "yao"}, {L'瑾', "jin"}, {L'璇', "xuan"},
-    {L'璐', "lu"}, {L'璟', "jing"}, {L'玥', "yue"}, {L'瑄', "xuan"}, {L'睿', "rui"},
-    {L'祎', "yi"}, {L'筱', "xiao"}, {L'笙', "sheng"}, {L'茗', "ming"}, {L'萱', "xuan"},
-    {L'薇', "wei"}, {L'菲', "fei"}, {L'诺', "nuo"}, {L'轩', "xuan"}, {L'宸', "chen"},
-    {L'奕', "yi"}, {L'歆', "xin"}, {L'皓', "hao"}, {L'鑫', "xin"}, {L'铭', "ming"},
-    {L'锋', "feng"}, {L'锐', "rui"}, {L'锦', "jin"}, {L'雯', "wen"}, {L'婷', "ting"},
+    {L'淼', "miao"}, {L'渲', "xuan"}, {L'湛', "zhan"}, {L'潇', "xiao"}, {L'澈', "che"},
+    {L'瀚', "han"}, {L'灏', "hao"}, {L'炖', "dun"}, {L'炫', "xuan"}, {L'烁', "shuo"},
+    {L'烨', "ye"}, {L'焖', "men"}, {L'焗', "ju"}, {L'焱', "yan"}, {L'煊', "xuan"},
+    {L'煜', "yu"}, {L'煲', "bao"}, {L'熙', "xi"}, {L'熠', "yi"}, {L'玥', "yue"},
+    {L'珺', "jun"}, {L'琛', "chen"}, {L'琦', "qi"}, {L'琪', "qi"}, {L'瑄', "xuan"},
+    {L'瑛', "ying"}, {L'瑜', "yu"}, {L'瑞', "rui"}, {L'瑶', "yao"}, {L'瑾', "jin"},
+    {L'璇', "xuan"}, {L'璐', "lu"}, {L'璟', "jing"}, {L'皓', "hao"}, {L'睿', "rui"},
+    {L'祎', "yi"}, {L'笙', "sheng"}, {L'筱', "xiao"}, {L'茗', "ming"}, {L'菲', "fei"},
+    {L'萱', "xuan"}, {L'薇', "wei"}, {L'诺', "nuo"}, {L'轩', "xuan"}, {L'鑫', "xin"},
+    {L'铭', "ming"}, {L'锋', "feng"}, {L'锐', "rui"}, {L'锦', "jin"}, {L'雯', "wen"},
     {L'鸿', "hong"}, {L'鹏', "peng"}, {L'鹤', "he"}, {L'麟', "lin"}, {L'黛', "dai"},
 };
 
-const char* LookupCharPinyin(wchar_t ch) noexcept {
-    for (const auto& sup : kSupplementalPinyin) {
-        if (sup.ch == ch) {
-            return sup.pinyin;
+constexpr bool IsSupplementalPinyinSorted() noexcept {
+    for (size_t i = 1; i < std::size(kSupplementalPinyin); ++i) {
+        if (!(kSupplementalPinyin[i - 1].ch < kSupplementalPinyin[i].ch)) {
+            return false;
         }
+    }
+    return true;
+}
+static_assert(IsSupplementalPinyinSorted(), "kSupplementalPinyin must be sorted by wchar_t code point");
+
+const char* LookupCharPinyin(wchar_t ch) noexcept {
+    auto supIt = std::lower_bound(
+        std::begin(kSupplementalPinyin),
+        std::end(kSupplementalPinyin),
+        ch,
+        [](const SupplementalCharPinyin& entry, wchar_t val) { return entry.ch < val; });
+    if (supIt != std::end(kSupplementalPinyin) && supIt->ch == ch) {
+        return supIt->pinyin;
     }
     if (ch < 0x4E00 || ch > 0x9FFF) {
         return nullptr;
@@ -248,6 +261,31 @@ std::wstring BuildPinyinInitials(std::wstring_view text) {
 
 PinyinText BuildPinyinText(std::wstring_view text) {
     PinyinText out;
+    bool hasNonAscii = false;
+    for (wchar_t ch : text) {
+        if (ch >= 0x80) {
+            hasNonAscii = true;
+            break;
+        }
+    }
+
+    if (!hasNonAscii) {
+        const size_t n = text.size();
+        out.initials.reserve(n);
+        out.fullPinyin.reserve(n);
+        out.fullPosToCharIdx.reserve(n);
+        for (size_t i = 0; i < n; ++i) {
+            const wchar_t orig = text[i];
+            const wchar_t lower = (orig >= L'A' && orig <= L'Z')
+                                      ? static_cast<wchar_t>(orig + (L'a' - L'A'))
+                                      : orig;
+            out.initials.push_back(lower);
+            out.fullPinyin.push_back(lower);
+            out.fullPosToCharIdx.push_back(static_cast<uint16_t>(i));
+        }
+        return out;
+    }
+
     out.initials.reserve(text.size());
     out.fullPinyin.reserve(text.size() * 3);
     out.fullPosToCharIdx.reserve(text.size() * 3);
@@ -259,7 +297,9 @@ PinyinText BuildPinyinText(std::wstring_view text) {
         const wchar_t orig = text[i];
         const wchar_t simp = simplified[i];
         if (orig < 0x80) {
-            const wchar_t lower = static_cast<wchar_t>(std::towlower(orig));
+            const wchar_t lower = (orig >= L'A' && orig <= L'Z')
+                                      ? static_cast<wchar_t>(orig + (L'a' - L'A'))
+                                      : orig;
             out.initials.push_back(lower);
             out.fullPinyin.push_back(lower);
             out.fullPosToCharIdx.push_back(static_cast<uint16_t>(i));

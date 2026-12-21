@@ -8,12 +8,14 @@
 #include "integration/TrayIconManager.h"
 #include "integration/WinEHook.h"
 #include "ipc/IpcServer.h"
+#include "search/FolderSizeCalculator.h"
 #include "shell/IconCache.h"
 #include "shell/PidlUtils.h"
 #include "shell/TabSession.h"
 #include "ui/BookmarkBar.h"
 #include "ui/BookmarkPopupMenu.h"
 #include "ui/CommandPaletteOverlay.h"
+#include "ui/FolderSizePanel.h"
 #include "ui/NavBar.h"
 #include "ui/QuickSearchOverlay.h"
 #include "ui/TabStrip.h"
@@ -86,6 +88,8 @@ public:
     void ToggleNavPane();
     void TogglePreviewPane();
     void ToggleDetailsPane();
+    void ToggleActiveTabFolderSizes();
+    bool IsActiveTabFolderSizesEnabled() const noexcept;
     void ToggleCurrentFolderBookmark();
     bool CreateNewFolderInActiveTab(std::wstring* outCreatedPath = nullptr);
 
@@ -125,10 +129,13 @@ public:
     MouseHookManager& MouseHook() noexcept { return m_mouseHook; }
     const TabStrip& GetTabStrip() const noexcept { return m_tabStrip; }
     const NavBar& GetNavBar() const noexcept { return m_navBar; }
+    NavBar& MutableNavBar() noexcept { return m_navBar; }
     const BookmarkBar& GetBookmarkBar() const noexcept { return m_bookmarkBar; }
     BookmarkBar& MutableBookmarkBar() noexcept { return m_bookmarkBar; }
+    const FolderSizePanel& GetFolderSizePanel() const noexcept { return m_folderSizePanel; }
     QuickSearchOverlay& MutableQuickSearch() noexcept { return m_quickSearch; }
     CommandPaletteOverlay& MutableCommandPalette() noexcept { return m_commandPalette; }
+    bool HasMainBackBuffer() const noexcept { return m_backBuffer.HasBuffer(); }
     bool OpenQuickSearch(std::wstring initialQuery = {}, bool closeOnEmptyBackspace = false);
     bool OpenCommandPalette(bool commandMode);
 
@@ -173,6 +180,7 @@ public:
     static constexpr UINT WM_APP_QS_CHUNK = WM_APP + 18;
     static constexpr UINT WM_APP_OPEN_BG_ITEM = WM_APP + 19;
     static constexpr UINT WM_APP_REDIRECT_NAV_TO_RIGHT = WM_APP + 20;
+    static constexpr UINT WM_APP_FOLDER_SIZE_UPDATE = WM_APP + 21;
 
 private:
     struct PaneState {
@@ -195,6 +203,7 @@ private:
         FILETIME dirMtime{};
         ULONGLONG cacheTick = 0;
         size_t itemCount = 0;
+        bool complete = false;
         std::vector<ViewItemEntry> items;
     };
 
@@ -230,12 +239,14 @@ private:
     void ApplySessionState(const SessionState& state, bool applyWindowPlacement);
 
     void LayoutChildren();
+    void LayoutSplitPanes();
     RECT ComputeViewAreaBounds() const;
     RECT ComputePaneViewBounds(int paneIndex) const;
     RECT ComputeViewBounds() const;
     RECT ComputeViewBoundsScreen() const;
     void PaintMainWindow(HDC hdc);
     void SyncUiWithActiveTab();
+    void SyncFolderSizePanel(bool forceRescan = false);
     void RefreshTabStrip();
     void OnTabStateChanged(uint64_t tabId);
     bool OnTabNavigationPending(uint64_t tabId, PCIDLIST_ABSOLUTE pidl);
@@ -247,7 +258,8 @@ private:
     void InvalidateQuickSearchCache();
 
     void ScheduleSessionSave();
-    void SyncActiveWorkspaceIfNeeded(const SessionState& snapshot);
+    void SyncActiveWorkspaceIfNeeded(const SessionState& snapshot, bool async);
+    void UpdateIdleHibernateTimer();
     void ArmTrayHibernateTimer();
     void TrimWorkingSet() noexcept;
     SessionState BuildSessionState() const;
@@ -267,6 +279,7 @@ private:
 
     HWND m_hwnd = nullptr;
     UINT m_dpi = 96;
+    UINT m_msgTaskbarCreated = 0;
     bool m_forceQuit = false;
     wil::unique_hicon m_appIconBig;
     wil::unique_hicon m_appIconSmall;
@@ -283,6 +296,10 @@ private:
     TabStrip m_tabStrip;
     NavBar m_navBar;
     BookmarkBar m_bookmarkBar;
+    FolderSizeCalculator m_folderSizeCalc;
+    FolderSizePanel m_folderSizePanel;
+    uint64_t m_folderSizeTabId = 0;
+    std::wstring m_folderSizePath;
     QuickSearchOverlay m_quickSearch;
     CommandPaletteOverlay m_commandPalette;
     std::wstring m_quickSearchFolderKey;
@@ -303,6 +320,7 @@ private:
     bool m_hoverSplitter = false;
     bool m_trackingMouse = false;
     bool m_trackingNcMouse = false;
+    bool m_maxBtnPressed = false;
     ULONGLONG m_lastNavPaneInteractTick = 0;
     UniquePidl m_pendingRightNavPidl;
 
@@ -320,6 +338,7 @@ private:
     std::mutex m_sessionMutex;
     std::condition_variable m_sessionCv;
     std::optional<SessionState> m_pendingSessionSave;
+    std::optional<std::vector<WorkspaceProfile>> m_pendingWorkspacesSave;
     bool m_sessionWorkerStop = false;
     bool m_sessionSaveInProgress = false;
 };

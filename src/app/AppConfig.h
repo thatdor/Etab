@@ -10,7 +10,7 @@
 namespace etab {
 
 #ifndef ETAB_VERSION_WSTR
-#define ETAB_VERSION_WSTR L"0.2.1"
+#define ETAB_VERSION_WSTR L"0.3.0"
 #endif
 inline constexpr const wchar_t* kAppVersion = ETAB_VERSION_WSTR;
 
@@ -57,6 +57,7 @@ struct AppConfig {
     bool start_with_windows = false;
     bool activate_existing_tab_on_open = false;
     bool auto_sync_active_workspace = false;
+    bool show_tab_icons = true;
     std::vector<std::pair<std::wstring, std::wstring>> address_aliases;
 };
 

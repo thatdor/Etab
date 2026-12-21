@@ -121,6 +121,43 @@ inline void FrameSolidRect(HDC hdc, const RECT& rc, COLORREF color) noexcept {
     SelectObject(hdc, oldBrush);
 }
 
+inline void DrawBookmarkRibbonIcon(HDC hdc,
+                                   const RECT& iconRc,
+                                   COLORREF accentColor,
+                                   COLORREF fillColor) noexcept {
+    if (!hdc || iconRc.right <= iconRc.left || iconRc.bottom <= iconRc.top) {
+        return;
+    }
+    const int w = iconRc.right - iconRc.left;
+    const int h = iconRc.bottom - iconRc.top;
+    const int left = iconRc.left + (w * 3) / 16;
+    const int right = iconRc.right - (w * 3) / 16;
+    const int top = iconRc.top + (h * 2) / 16;
+    const int bottom = iconRc.bottom - (h * 2) / 16;
+    const int midX = (left + right) / 2;
+    const int notchY = bottom - (h * 4) / 16;
+    const POINT pts[5] = {
+        {left, top},
+        {right, top},
+        {right, bottom},
+        {midX, notchY},
+        {left, bottom},
+    };
+    HGDIOBJ oldBrush = SelectObject(hdc, GetStockObject(DC_BRUSH));
+    HGDIOBJ oldPen = SelectObject(hdc, GetStockObject(DC_PEN));
+    const COLORREF prevBrush = SetDCBrushColor(hdc, fillColor);
+    const COLORREF prevPen = SetDCPenColor(hdc, accentColor);
+    Polygon(hdc, pts, 5);
+    if (prevBrush != CLR_INVALID) {
+        SetDCBrushColor(hdc, prevBrush);
+    }
+    if (prevPen != CLR_INVALID) {
+        SetDCPenColor(hdc, prevPen);
+    }
+    SelectObject(hdc, oldPen);
+    SelectObject(hdc, oldBrush);
+}
+
 class GdiBackBuffer {
 public:
     GdiBackBuffer() = default;
@@ -140,6 +177,8 @@ private:
     HGDIOBJ m_oldBmp = nullptr;
     int m_width = 0;
     int m_height = 0;
+    int m_capWidth = 0;
+    int m_capHeight = 0;
 };
 
 }  // namespace etab

@@ -35,6 +35,10 @@ std::wstring TrimQuotes(std::wstring s) {
     return s;
 }
 
+bool PathExists(const std::wstring& p) {
+    return !p.empty() && GetFileAttributesW(p.c_str()) != INVALID_FILE_ATTRIBUTES;
+}
+
 }  // namespace
 
 LaunchArguments ParseLaunchArguments(PCWSTR /*cmdLine*/) {
@@ -56,25 +60,57 @@ LaunchArguments ParseLaunchArguments(PCWSTR /*cmdLine*/) {
         }
         if (StartsWithInsensitive(arg, L"/select,")) {
             out.selectMode = true;
-            out.path = TrimQuotes(std::wstring(arg.substr(8)));
+            std::wstring candidate = TrimQuotes(std::wstring(arg.substr(8)));
+            // Recover unquoted paths containing spaces after /select,.
+            if (!PathExists(candidate) && i + 1 < argc) {
+                std::wstring joined = candidate;
+                int consumed = i;
+                for (int j = i + 1; j < argc; ++j) {
+                    if (!argv[j] || argv[j][0] == L'\0') continue;
+                    std::wstring_view nextArg(argv[j]);
+                    if (_wcsicmp(argv[j], L"--new-instance") == 0 ||
+                        StartsWithInsensitive(nextArg, L"/select")) {
+                        break;
+                    }
+                    joined += L" ";
+                    joined += argv[j];
+                    const std::wstring trimmedJoined = TrimQuotes(joined);
+                    if (PathExists(trimmedJoined)) {
+                        candidate = trimmedJoined;
+                        consumed = j;
+                        break;
+                    }
+                }
+                i = consumed;
+            }
+            if (!candidate.empty()) {
+                out.paths.push_back(std::move(candidate));
+            }
             continue;
         }
         if (_wcsicmp(argv[i], L"/select") == 0 && i + 1 < argc) {
             out.selectMode = true;
-            out.path = TrimQuotes(argv[++i]);
+            std::wstring candidate = TrimQuotes(argv[++i]);
+            if (!candidate.empty()) {
+                out.paths.push_back(std::move(candidate));
+            }
             continue;
         }
-        if (out.path.empty()) {
-            out.path = TrimQuotes(std::wstring(arg));
+        std::wstring candidate = TrimQuotes(std::wstring(arg));
+        if (!candidate.empty()) {
+            out.paths.push_back(std::move(candidate));
         }
     }
 
     LocalFree(argv);
 
-    if (!out.selectMode && !out.path.empty()) {
-        const DWORD attrs = GetFileAttributesW(out.path.c_str());
-        if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0) {
-            out.selectMode = true;
+    if (!out.paths.empty()) {
+        out.path = out.paths.front();
+        if (!out.selectMode && out.paths.size() == 1) {
+            const DWORD attrs = GetFileAttributesW(out.path.c_str());
+            if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+                out.selectMode = true;
+            }
         }
     }
     return out;

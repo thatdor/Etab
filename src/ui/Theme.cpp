@@ -75,7 +75,12 @@ HDC GdiBackBuffer::Begin(HDC targetDc, int width, int height) noexcept {
             return nullptr;
         }
     }
-    if (!m_bmp || m_width != width || m_height != height) {
+    const bool needAlloc = !m_bmp ||
+                           width > m_capWidth ||
+                           height > m_capHeight ||
+                           width * 2 < m_capWidth ||
+                           height * 2 < m_capHeight;
+    if (needAlloc) {
         if (m_bmp) {
             if (m_oldBmp) {
                 SelectObject(m_dc, m_oldBmp);
@@ -88,12 +93,16 @@ HDC GdiBackBuffer::Begin(HDC targetDc, int width, int height) noexcept {
         if (!m_bmp) {
             m_width = 0;
             m_height = 0;
+            m_capWidth = 0;
+            m_capHeight = 0;
             return nullptr;
         }
         m_oldBmp = SelectObject(m_dc, m_bmp);
-        m_width = width;
-        m_height = height;
+        m_capWidth = width;
+        m_capHeight = height;
     }
+    m_width = width;
+    m_height = height;
     return m_dc;
 }
 
@@ -122,6 +131,8 @@ void GdiBackBuffer::Reset() noexcept {
     }
     m_width = 0;
     m_height = 0;
+    m_capWidth = 0;
+    m_capHeight = 0;
 }
 
 }  // namespace etab

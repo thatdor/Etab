@@ -1,5 +1,6 @@
 #include "app/AppConfig.h"
 #include "app/BookmarkModel.h"
+#include "app/I18n.h"
 #include "app/SessionStore.h"
 #include "input/AcceleratorRouter.h"
 #include "input/MouseHookManager.h"
@@ -522,14 +523,16 @@ int main() {
             }
             std::printf("[PASS] BookmarkBar message-level horizontal reorder & drop-into-folder verified\n");
 
-            // 3) Verify BookmarkBar folder button clearance (no dropdown triangle overlap)
+            // 3) Verify BookmarkBar folder & bookmark share compact layout (no dropdown triangle)
             win.Bookmarks().MutableRoots().clear();
             win.Bookmarks().AddFolder("", -1, L"favor");
+            win.Bookmarks().AddBookmark("", -1, L"favor", L"C:\\");
             win.MutableBookmarkBar().Refresh();
             PumpMessagesFor(30);
-            auto rFavor = win.GetBookmarkBar().ItemRectForRootIndex(0);
-            if (!rFavor) {
-                std::printf("[FAIL] Missing favor folder layout rect\n");
+            auto rFavorFolder = win.GetBookmarkBar().ItemRectForRootIndex(0);
+            auto rFavorBm = win.GetBookmarkBar().ItemRectForRootIndex(1);
+            if (!rFavorFolder || !rFavorBm) {
+                std::printf("[FAIL] Missing favor folder/bookmark layout rects\n");
                 return 1;
             }
             const UINT barDpi = GetDpiForWindow(win.Hwnd());
@@ -548,14 +551,15 @@ int main() {
             if (barDc) ReleaseDC(barHwnd, barDc);
             if (measureFont) DeleteObject(measureFont);
             const int favorTextW = favorTextRc.right - favorTextRc.left;
-            const int favorBtnW = rFavor->right - rFavor->left;
-            const int minReserve = MulDiv(45, static_cast<int>(barDpi ? barDpi : 96), 96);
-            if (favorBtnW < favorTextW + minReserve) {
-                std::printf("[FAIL] BookmarkBar folder clearance too small: btnW=%d, textW=%d, minReserve=%d\n",
-                            favorBtnW, favorTextW, minReserve);
+            const int favorBtnW = rFavorFolder->right - rFavorFolder->left;
+            const int favorBmW = rFavorBm->right - rFavorBm->left;
+            const int minReserve = MulDiv(34, static_cast<int>(barDpi ? barDpi : 96), 96);
+            if (favorBtnW < favorTextW + minReserve || favorBtnW != favorBmW) {
+                std::printf("[FAIL] BookmarkBar icon-only folder layout mismatch: folderW=%d, bmW=%d, textW=%d, minReserve=%d\n",
+                            favorBtnW, favorBmW, favorTextW, minReserve);
                 return 1;
             }
-            std::printf("[PASS] BookmarkBar folder triangle clearance verified (btnW=%d, textW=%d)\n",
+            std::printf("[PASS] BookmarkBar icon-only folder/bookmark layout verified (btnW=%d, textW=%d)\n",
                         favorBtnW, favorTextW);
         }
 
@@ -643,13 +647,15 @@ int main() {
                 std::printf("[FAIL] CreateNewFolderInActiveTab failed\n");
                 return 1;
             }
-            if (!std::filesystem::exists(parentDir / L"新建文件夹", ec) ||
-                !std::filesystem::exists(parentDir / L"新建文件夹 (2)", ec)) {
+            const std::wstring expectedBase = etab::Tr(L"新建文件夹", L"New folder");
+            const std::wstring expectedSecond = expectedBase + L" (2)";
+            if (!std::filesystem::exists(parentDir / expectedBase, ec) ||
+                !std::filesystem::exists(parentDir / expectedSecond, ec)) {
                 std::printf("[FAIL] Created folders missing on disk\n");
                 return 1;
             }
             const bool selectedNew2 = PumpUntil(5000, [&]() {
-                return _wcsicmp(histTab->SelectedItemName().c_str(), L"新建文件夹 (2)") == 0;
+                return _wcsicmp(histTab->SelectedItemName().c_str(), expectedSecond.c_str()) == 0;
             });
             if (!selectedNew2) {
                 std::printf("[FAIL] Newly created folder was not selected in view (selected='%ls')\n",

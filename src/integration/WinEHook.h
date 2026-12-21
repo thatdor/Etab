@@ -23,6 +23,7 @@ private:
     HHOOK m_hook = nullptr;
     HWND m_targetHwnd = nullptr;
     UINT m_notifyMsg = 0;
+    bool m_swallowNextEKeyUp = false;
 };
 
 }  // namespace etab

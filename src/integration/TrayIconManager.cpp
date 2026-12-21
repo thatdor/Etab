@@ -69,6 +69,54 @@ void TrayIconManager::Hide() {
     m_visible = false;
 }
 
+bool TrayIconManager::ReRegister() {
+    if (!m_visible || !m_ownerHwnd || !IsWindow(m_ownerHwnd) || m_callbackMsg == 0) {
+        return false;
+    }
+    m_visible = false;
+    NOTIFYICONDATAW nid{};
+    nid.cbSize = sizeof(nid);
+    nid.hWnd = m_ownerHwnd;
+    nid.uID = kTrayIconId;
+    nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+    nid.uCallbackMessage = m_callbackMsg;
+    nid.hIcon = m_icon.get();
+    wcscpy_s(nid.szTip, L"Etab");
+
+    if (!Shell_NotifyIconW(NIM_ADD, &nid)) {
+        return false;
+    }
+    nid.uVersion = NOTIFYICON_VERSION_4;
+    Shell_NotifyIconW(NIM_SETVERSION, &nid);
+    m_visible = true;
+    return true;
+}
+
+void TrayIconManager::UpdateDpi(UINT dpi) {
+    if (!m_ownerHwnd || !IsWindow(m_ownerHwnd)) {
+        return;
+    }
+    const UINT effDpi = dpi ? dpi : 96;
+    const HINSTANCE hInst = GetModuleHandleW(nullptr);
+    const int smW = GetSystemMetricsForDpi(SM_CXSMICON, effDpi);
+    const int smH = GetSystemMetricsForDpi(SM_CYSMICON, effDpi);
+    wil::unique_hicon newIcon(static_cast<HICON>(LoadImageW(
+        hInst, MAKEINTRESOURCEW(IDI_ETAB_APP), IMAGE_ICON, smW, smH, LR_DEFAULTCOLOR)));
+    if (!newIcon) {
+        return;
+    }
+    m_icon = std::move(newIcon);
+    if (m_visible) {
+        NOTIFYICONDATAW nid{};
+        nid.cbSize = sizeof(nid);
+        nid.hWnd = m_ownerHwnd;
+        nid.uID = kTrayIconId;
+        nid.uFlags = NIF_ICON;
+        nid.hIcon = m_icon.get();
+        Shell_NotifyIconW(NIM_MODIFY, &nid);
+    }
+}
+
 void TrayIconManager::ShowContextMenu() {
     if (!m_ownerHwnd || !IsWindow(m_ownerHwnd)) {
         return;

@@ -36,7 +36,9 @@ bool MouseHookManager::Install(IMouseHookHost* host) {
     m_host = host;
     m_lastClickTime = 0;
     m_lastClickHwnd = nullptr;
-    m_lastClickWasBlank = false;
+    m_hasPendingClick = false;
+    m_midDownItemName.clear();
+    m_midDownHwnd = nullptr;
     s_instance = this;
     m_hook = SetWindowsHookExW(WH_MOUSE, &MouseHookManager::MouseProc, nullptr, GetCurrentThreadId());
     return m_hook != nullptr;
@@ -51,7 +53,9 @@ void MouseHookManager::Uninstall() {
     m_host = nullptr;
     m_lastClickTime = 0;
     m_lastClickHwnd = nullptr;
-    m_lastClickWasBlank = false;
+    m_hasPendingClick = false;
+    m_midDownItemName.clear();
+    m_midDownHwnd = nullptr;
     if (s_instance == this) {
         s_instance = nullptr;
     }
@@ -257,9 +261,8 @@ LRESULT MouseHookManager::OnMouseEvent(int nCode, WPARAM wParam, LPARAM lParam) 
     }
 
     // 3. Double-click blank area in file list -> Go Up.
-    // Note: DirectUIHWND on Win10 does NOT have CS_DBLCLKS, so Windows only sends
-    // WM_LBUTTONDOWN (never WM_LBUTTONDBLCLK) for it. We check blank-hit on BOTH
-    // the first and second click to prevent accidental GoUp when clicking an item then blank space.
+    // Lazy UIA check: first click only records coordinates/time (zero UIA overhead).
+    // Only invoke IUIAutomation when a second click arrives within double-click window.
     if (wParam == WM_LBUTTONDOWN && m_host->IsBlankDoubleClickGoUpEnabled()) {
         if (IsFileListWindow(mhs->hwnd) && !IsWindowClassName(GetFocus(), L"Edit")) {
             const ULONGLONG now = GetTickCount64();
@@ -268,7 +271,7 @@ LRESULT MouseHookManager::OnMouseEvent(int nCode, WPARAM wParam, LPARAM lParam) 
             const int maxDy = std::max(4, GetSystemMetrics(SM_CYDOUBLECLK) / 2);
 
             const bool isDoubleClick =
-                m_lastClickWasBlank &&
+                m_hasPendingClick &&
                 (m_lastClickHwnd == mhs->hwnd) &&
                 (now - m_lastClickTime <= dblTime) &&
                 (std::abs(mhs->pt.x - m_lastClickPt.x) <= maxDx) &&
@@ -277,25 +280,32 @@ LRESULT MouseHookManager::OnMouseEvent(int nCode, WPARAM wParam, LPARAM lParam) 
             if (isDoubleClick) {
                 m_lastClickTime = 0;
                 m_lastClickHwnd = nullptr;
-                m_lastClickWasBlank = false;
+                m_hasPendingClick = false;
                 if (IsPointOnBlankFileView(mhs->pt)) {
                     m_host->RequestGoUpFromHook();
                     return 1;
                 }
-            } else if (IsPointOnBlankFileView(mhs->pt)) {
+            } else {
                 m_lastClickTime = now;
                 m_lastClickPt = mhs->pt;
                 m_lastClickHwnd = mhs->hwnd;
-                m_lastClickWasBlank = true;
-            } else {
-                m_lastClickTime = 0;
-                m_lastClickHwnd = nullptr;
-                m_lastClickWasBlank = false;
+                m_hasPendingClick = true;
             }
         } else {
             m_lastClickTime = 0;
             m_lastClickHwnd = nullptr;
-            m_lastClickWasBlank = false;
+            m_hasPendingClick = false;
+        }
+    }
+
+    if (wParam == WM_LBUTTONUP && m_hasPendingClick) {
+        const int maxDx = std::max(4, GetSystemMetrics(SM_CXDOUBLECLK) / 2);
+        const int maxDy = std::max(4, GetSystemMetrics(SM_CYDOUBLECLK) / 2);
+        if (std::abs(mhs->pt.x - m_lastClickPt.x) > maxDx ||
+            std::abs(mhs->pt.y - m_lastClickPt.y) > maxDy) {
+            m_lastClickTime = 0;
+            m_lastClickHwnd = nullptr;
+            m_hasPendingClick = false;
         }
     }
 
@@ -304,7 +314,7 @@ LRESULT MouseHookManager::OnMouseEvent(int nCode, WPARAM wParam, LPARAM lParam) 
             if (IsPointOnBlankFileView(mhs->pt)) {
                 m_lastClickTime = 0;
                 m_lastClickHwnd = nullptr;
-                m_lastClickWasBlank = false;
+                m_hasPendingClick = false;
                 m_host->RequestGoUpFromHook();
                 return 1;
             }
@@ -312,7 +322,43 @@ LRESULT MouseHookManager::OnMouseEvent(int nCode, WPARAM wParam, LPARAM lParam) 
     }
 
     // 4. Middle-click folder / drive item in file list -> Open in new background tab.
+    // Pair WM_MBUTTONDOWN with WM_MBUTTONUP to suppress DirectUIHWND auto-scroll circle.
+    if (wParam == WM_MBUTTONDOWN) {
+        m_midDownItemName.clear();
+        m_midDownHwnd = nullptr;
+        if (IsFileListWindow(mhs->hwnd) && !IsWindowClassName(GetFocus(), L"Edit")) {
+            const std::wstring itemName = TryGetListItemNameAtPoint(mhs->pt);
+            if (!itemName.empty()) {
+                m_midDownItemName = itemName;
+                m_midDownPt = mhs->pt;
+                m_midDownHwnd = mhs->hwnd;
+                return 1;
+            }
+        }
+    }
+
     if (wParam == WM_MBUTTONUP) {
+        if (!m_midDownItemName.empty() && m_midDownHwnd == mhs->hwnd) {
+            std::wstring itemName = std::move(m_midDownItemName);
+            const POINT downPt = m_midDownPt;
+            m_midDownItemName.clear();
+            m_midDownHwnd = nullptr;
+            if (std::abs(mhs->pt.x - downPt.x) <= 16 && std::abs(mhs->pt.y - downPt.y) <= 16) {
+                std::wstring fallbackPath;
+                const std::wstring baseFolder = m_host->GetActiveFolderFileSystemPath();
+                if (!baseFolder.empty()) {
+                    const std::filesystem::path candidate = std::filesystem::path(baseFolder) / itemName;
+                    const DWORD attrs = GetFileAttributesW(candidate.c_str());
+                    if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+                        fallbackPath = candidate.wstring();
+                    }
+                }
+                m_host->RequestOpenBackgroundItemFromHook(itemName, fallbackPath);
+            }
+            return 1;
+        }
+        m_midDownItemName.clear();
+        m_midDownHwnd = nullptr;
         if (IsFileListWindow(mhs->hwnd) && !IsWindowClassName(GetFocus(), L"Edit")) {
             const std::wstring itemName = TryGetListItemNameAtPoint(mhs->pt);
             if (!itemName.empty()) {

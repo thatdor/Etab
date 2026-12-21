@@ -1,5 +1,6 @@
 #pragma once
 
+#include "ui/AddressAutocomplete.h"
 #include "ui/Theme.h"
 
 #include <windows.h>
@@ -27,9 +28,14 @@ struct NavBarCallbacks {
     std::function<void()> onRefresh;
     std::function<void()> onNewFolder;
     std::function<void()> onToggleSplitView;
+    std::function<void()> onToggleFolderSizes;
     std::function<void()> onToggleBookmark;
     std::function<void(POINT screenPt)> onOpenMenu;
     std::function<void(std::wstring_view path)> onNavigatePath;
+    std::function<void(std::wstring_view path)> onOpenPathBackground;
+    std::function<void()> onBackBackground;
+    std::function<void()> onForwardBackground;
+    std::function<void()> onUpBackground;
     std::function<void()> onEscapeAddressBar;
 };
 
@@ -49,16 +55,28 @@ public:
     void SetPath(std::wstring_view path, std::wstring_view displayTitle = {});
     void SetBookmarked(bool bookmarked);
     void SetSplitViewActive(bool active);
+    void SetFolderSizesActive(bool active);
     void SetNavigationState(bool canBack, bool canForward, bool hasRecent, bool canCreateFolder);
     void FocusAddressBar();
     bool HandleEditKey(const MSG& msg);
+    void DismissAutocomplete();
+    void ClearAutocompleteCache() { m_autocomplete.ClearCache(); }
+    void RepositionAutocomplete();
 
     bool IsEditMode() const noexcept { return m_editMode; }
+    bool IsAutocompleteOpen() const noexcept { return m_autocomplete.IsOpen(); }
+    const std::vector<AddressSuggestion>& AutocompleteItems() const noexcept { return m_autocomplete.Items(); }
+    int AutocompleteSelectedIndex() const noexcept { return m_autocomplete.SelectedIndex(); }
+    std::wstring CurrentEditText() const { return ReadEditText(); }
+    void SimulateEditInputForTest(std::wstring_view text, bool suppressInline = false);
     const std::vector<BreadcrumbSegment>& Segments() const noexcept { return m_segments; }
 
     HWND Hwnd() const noexcept { return m_hwnd; }
     HWND AddressEditHwnd() const noexcept { return m_editHwnd; }
-    void ReleaseBackBuffer() noexcept { m_backBuffer.Reset(); }
+    void ReleaseBackBuffer() noexcept {
+        m_backBuffer.Reset();
+        m_autocomplete.ReleaseMemory();
+    }
 
 private:
     enum class ButtonId : int {
@@ -68,10 +86,11 @@ private:
         Up = 3,
         Refresh = 4,
         NewFolder = 5,
-        SplitView = 6,
-        Star = 7,
-        Menu = 8,
-        Count = 9
+        FolderSizes = 6,
+        SplitView = 7,
+        Star = 8,
+        Menu = 9,
+        Count = 10
     };
 
     struct BreadcrumbSep {
@@ -95,6 +114,11 @@ private:
     int HitTestSeparator(POINT pt) const noexcept;
     void Paint(HDC hdc);
     std::wstring ReadEditText() const;
+    void SetEditTextProgrammatic(std::wstring_view text, int selStart, int selEnd);
+    RECT AddressBoxScreenRect() const noexcept;
+    void UpdateAutocompleteFromEdit(bool allowInlinePreview);
+    void CommitAutocompleteSuggestion(const AddressSuggestion& suggestion);
+    void ApplyAutocompleteSelectionToEdit(int idx);
 
     static void EnsureClassRegistered(HINSTANCE hInst);
     static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
@@ -117,6 +141,7 @@ private:
     std::wstring m_lastTooltipText;
     bool m_bookmarked = false;
     bool m_splitViewActive = false;
+    bool m_folderSizesActive = false;
     bool m_editMode = false;
     bool m_canBack = false;
     bool m_canForward = false;
@@ -138,6 +163,13 @@ private:
     bool m_hoverOverflowSeg = false;
     bool m_trackingMouse = false;
     GdiBackBuffer m_backBuffer;
+
+    AddressAutocompletePopup m_autocomplete;
+    std::wstring m_userTypedText;
+    bool m_updatingEditText = false;
+    bool m_suppressInlineAppend = false;
+    bool m_hasInlinePreview = false;
+    bool m_inImeComposition = false;
 };
 
 }  // namespace etab

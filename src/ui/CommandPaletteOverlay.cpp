@@ -34,6 +34,7 @@ void DrawHighlightedTitle(HDC hdc,
                           COLORREF normalColor,
                           COLORREF highlightColor,
                           COLORREF highlightBg,
+                          int pillInsetY,
                           const std::vector<std::pair<size_t, size_t>>& ranges) {
     if (text.empty() || rc.right <= rc.left) {
         return;
@@ -68,7 +69,7 @@ void DrawHighlightedTitle(HDC hdc,
         RECT segRc{curX, rc.top, curX + segW, rc.bottom};
 
         if (highlighted) {
-            RECT pillRc{curX, rc.top + 2, std::min<int>(rc.right, curX + segW), rc.bottom - 2};
+            RECT pillRc{curX, rc.top + pillInsetY, std::min<int>(rc.right, curX + segW), rc.bottom - pillInsetY};
             FillSolidRect(hdc, pillRc, highlightBg);
             SetTextColor(hdc, highlightColor);
         } else {
@@ -188,7 +189,9 @@ bool CommandPaletteOverlay::Show(HWND ownerHwnd,
 
     m_ownerHwnd = ownerHwnd;
     m_anchorScreenRect = mainWindowScreenRect;
-    m_dpi = dpi ? dpi : 96;
+    const UINT effectiveDpi = dpi ? dpi : 96;
+    const bool dpiChanged = (m_dpi != effectiveDpi);
+    m_dpi = effectiveDpi;
     m_startInCommandMode = commandMode;
     m_onDismissed = std::move(onDismissed);
     m_hoverRow = -1;
@@ -215,7 +218,9 @@ bool CommandPaletteOverlay::Show(HWND ownerHwnd,
     if (!m_editBgBrush) {
         m_editBgBrush.reset(CreateSolidBrush(GetThemePalette().popupInputBg));
     }
-    RebuildFonts();
+    if (dpiChanged || !m_font) {
+        RebuildFonts();
+    }
 
     m_suppressDeactivate = true;
 
@@ -283,6 +288,7 @@ void CommandPaletteOverlay::Hide(bool restoreFocus) {
     m_suppressDeactivate = true;
     m_trackingMouse = false;
     m_hoverRow = -1;
+    m_wheelRemainder = 0;
     if (m_hwnd && IsWindow(m_hwnd) && IsWindowVisible(m_hwnd)) {
         ShowWindow(m_hwnd, SW_HIDE);
     }
@@ -567,7 +573,11 @@ void CommandPaletteOverlay::Paint(HDC hdc) {
             int textLeft = rowRc.left + Scale(10);
             if (!item.category.empty()) {
                 if (m_subFont) SelectObject(memDc, m_subFont.get());
-                RECT catRc{textLeft, rowRc.top + Scale(8), textLeft + Scale(58), rowRc.bottom - Scale(8)};
+                RECT catCalc{};
+                DrawTextW(memDc, item.category.c_str(), static_cast<int>(item.category.size()), &catCalc,
+                          DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
+                const int catW = std::max(Scale(44), static_cast<int>(catCalc.right - catCalc.left) + Scale(12));
+                RECT catRc{textLeft, rowRc.top + Scale(8), textLeft + catW, rowRc.bottom - Scale(8)};
                 FillSolidRect(memDc, catRc, pal.addrBg);
                 SetTextColor(memDc, pal.accent);
                 DrawTextW(memDc, item.category.c_str(), static_cast<int>(item.category.size()), &catRc,
@@ -595,6 +605,7 @@ void CommandPaletteOverlay::Paint(HDC hdc) {
                 DrawHighlightedTitle(
                     memDc, item.title, titleRc, m_font.get(), m_boldFont.get(),
                     pal.textPrimary, pal.matchHighlightText, pal.matchHighlightBg,
+                    Scale(2),
                     m_matches[matchIdx].highlightRanges);
             } else {
                 const int midY = rowRc.top + Scale(20);
@@ -602,6 +613,7 @@ void CommandPaletteOverlay::Paint(HDC hdc) {
                 DrawHighlightedTitle(
                     memDc, item.title, titleRc, m_font.get(), m_boldFont.get(),
                     pal.textPrimary, pal.matchHighlightText, pal.matchHighlightBg,
+                    Scale(2),
                     m_matches[matchIdx].highlightRanges);
 
                 if (m_subFont) SelectObject(memDc, m_subFont.get());
@@ -668,6 +680,10 @@ LRESULT CommandPaletteOverlay::HandleMessage(UINT msg, WPARAM wParam, LPARAM lPa
     case WM_ERASEBKGND:
         return 1;
 
+    case WM_DESTROY:
+        m_backBuffer.Reset();
+        return 0;
+
     case WM_PAINT: {
         PAINTSTRUCT ps{};
         HDC hdc = BeginPaint(m_hwnd, &ps);
@@ -690,7 +706,8 @@ LRESULT CommandPaletteOverlay::HandleMessage(UINT msg, WPARAM wParam, LPARAM lPa
                 const int len = GetWindowTextLengthW(m_editHwnd);
                 std::wstring text(static_cast<size_t>(std::max(0, len)), L'\0');
                 if (len > 0) {
-                    GetWindowTextW(m_editHwnd, text.data(), len + 1);
+                    const int copied = GetWindowTextW(m_editHwnd, text.data(), len + 1);
+                    text.resize(static_cast<size_t>(std::max(0, copied)));
                 }
                 m_query = std::move(text);
                 Refilter();
@@ -710,8 +727,23 @@ LRESULT CommandPaletteOverlay::HandleMessage(UINT msg, WPARAM wParam, LPARAM lPa
         POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
         const int row = HitTestRow(pt);
         if (row != m_hoverRow) {
+            const int prevRow = m_hoverRow;
             m_hoverRow = row;
-            InvalidateRect(m_hwnd, nullptr, FALSE);
+            RECT clientRc{};
+            GetClientRect(m_hwnd, &clientRc);
+            const int w = clientRc.right - clientRc.left;
+            const int listTop = Scale(kInputHeightDip) + Scale(kListPadDip);
+            const int rowH = Scale(kRowHeightDip);
+            auto invRow = [&](int matchIdx) {
+                if (matchIdx < 0) return;
+                const size_t um = static_cast<size_t>(matchIdx);
+                if (um < m_scrollOffset || um >= m_scrollOffset + kMaxVisibleRows) return;
+                const int rel = static_cast<int>(um - m_scrollOffset);
+                RECT r{Scale(4), listTop + rel * rowH, w - Scale(4), listTop + (rel + 1) * rowH};
+                InvalidateRect(m_hwnd, &r, FALSE);
+            };
+            invRow(prevRow);
+            invRow(m_hoverRow);
         }
         return 0;
     }
@@ -719,8 +751,21 @@ LRESULT CommandPaletteOverlay::HandleMessage(UINT msg, WPARAM wParam, LPARAM lPa
     case WM_MOUSELEAVE:
         m_trackingMouse = false;
         if (m_hoverRow != -1) {
+            const int prevRow = m_hoverRow;
             m_hoverRow = -1;
-            InvalidateRect(m_hwnd, nullptr, FALSE);
+            if (prevRow >= 0) {
+                const size_t um = static_cast<size_t>(prevRow);
+                if (um >= m_scrollOffset && um < m_scrollOffset + kMaxVisibleRows) {
+                    RECT clientRc{};
+                    GetClientRect(m_hwnd, &clientRc);
+                    const int w = clientRc.right - clientRc.left;
+                    const int listTop = Scale(kInputHeightDip) + Scale(kListPadDip);
+                    const int rowH = Scale(kRowHeightDip);
+                    const int rel = static_cast<int>(um - m_scrollOffset);
+                    RECT r{Scale(4), listTop + rel * rowH, w - Scale(4), listTop + (rel + 1) * rowH};
+                    InvalidateRect(m_hwnd, &r, FALSE);
+                }
+            }
         }
         return 0;
 
@@ -738,14 +783,17 @@ LRESULT CommandPaletteOverlay::HandleMessage(UINT msg, WPARAM wParam, LPARAM lPa
 
     case WM_MOUSEWHEEL:
         if (m_matches.size() > kMaxVisibleRows) {
-            const int delta = GET_WHEEL_DELTA_WPARAM(wParam);
-            const size_t maxOffset = m_matches.size() - kMaxVisibleRows;
-            if (delta < 0 && m_scrollOffset < maxOffset) {
-                ++m_scrollOffset;
-                InvalidateRect(m_hwnd, nullptr, FALSE);
-            } else if (delta > 0 && m_scrollOffset > 0) {
-                --m_scrollOffset;
-                InvalidateRect(m_hwnd, nullptr, FALSE);
+            m_wheelRemainder += GET_WHEEL_DELTA_WPARAM(wParam);
+            const int steps = -m_wheelRemainder / WHEEL_DELTA;
+            if (steps != 0) {
+                m_wheelRemainder %= WHEEL_DELTA;
+                const ptrdiff_t maxOffset = static_cast<ptrdiff_t>(m_matches.size() - kMaxVisibleRows);
+                const ptrdiff_t next = std::clamp<ptrdiff_t>(
+                    static_cast<ptrdiff_t>(m_scrollOffset) + steps, 0, maxOffset);
+                if (static_cast<size_t>(next) != m_scrollOffset) {
+                    m_scrollOffset = static_cast<size_t>(next);
+                    InvalidateRect(m_hwnd, nullptr, FALSE);
+                }
             }
         }
         return 0;

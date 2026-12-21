@@ -1,11 +1,61 @@
 #include "ipc/IpcServer.h"
 
+#include <sddl.h>
+
 #include <algorithm>
+#include <vector>
 
 namespace etab {
 namespace {
 
 constexpr DWORD kMaxRequestBytes = 64 * 1024;
+
+struct PipeSecurity {
+    SECURITY_ATTRIBUTES sa{};
+    PSECURITY_DESCRIPTOR sd = nullptr;
+
+    PipeSecurity() {
+        HANDLE token = nullptr;
+        if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) {
+            return;
+        }
+        DWORD needed = 0;
+        GetTokenInformation(token, TokenUser, nullptr, 0, &needed);
+        if (needed == 0) {
+            CloseHandle(token);
+            return;
+        }
+        std::vector<BYTE> buf(needed);
+        if (!GetTokenInformation(token, TokenUser, buf.data(), needed, &needed)) {
+            CloseHandle(token);
+            return;
+        }
+        CloseHandle(token);
+        const auto* user = reinterpret_cast<const TOKEN_USER*>(buf.data());
+        LPWSTR sidStr = nullptr;
+        if (!ConvertSidToStringSidW(user->User.Sid, &sidStr) || !sidStr) {
+            return;
+        }
+        const std::wstring sddl = std::wstring(L"D:(A;;GA;;;") + sidStr + L")";
+        LocalFree(sidStr);
+        if (ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                sddl.c_str(), SDDL_REVISION_1, &sd, nullptr)) {
+            sa.nLength = sizeof(sa);
+            sa.lpSecurityDescriptor = sd;
+            sa.bInheritHandle = FALSE;
+        } else {
+            sd = nullptr;
+        }
+    }
+
+    ~PipeSecurity() {
+        if (sd) {
+            LocalFree(sd);
+        }
+    }
+
+    SECURITY_ATTRIBUTES* Ptr() noexcept { return sd ? &sa : nullptr; }
+};
 
 }  // namespace
 
@@ -173,27 +223,29 @@ void IpcServer::PipeListenerLoop(std::wstring pipeName) {
     wil::unique_event ioEvent;
     ioEvent.create(wil::EventOptions::ManualReset);
 
+    PipeSecurity pipeSec;
+
     wil::unique_hfile currentPipe(CreateNamedPipeW(
         pipeName.c_str(),
         PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
-        PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+        PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
         PIPE_UNLIMITED_INSTANCES,
         kMaxRequestBytes,
         kMaxRequestBytes,
         0,
-        nullptr));
+        pipeSec.Ptr()));
 
     while (m_running.load(std::memory_order_acquire)) {
         if (!currentPipe.is_valid()) {
             currentPipe.reset(CreateNamedPipeW(
                 pipeName.c_str(),
                 PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
-                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
                 PIPE_UNLIMITED_INSTANCES,
                 kMaxRequestBytes,
                 kMaxRequestBytes,
                 0,
-                nullptr));
+                pipeSec.Ptr()));
             if (!currentPipe.is_valid()) {
                 if (WaitForSingleObject(m_stopEvent, 50) == WAIT_OBJECT_0) {
                     break;
@@ -237,12 +289,12 @@ void IpcServer::PipeListenerLoop(std::wstring pipeName) {
         wil::unique_hfile nextPipe(CreateNamedPipeW(
             pipeName.c_str(),
             PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
-            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
             PIPE_UNLIMITED_INSTANCES,
             kMaxRequestBytes,
             kMaxRequestBytes,
             0,
-            nullptr));
+            pipeSec.Ptr()));
 
         // Read single UTF-8 JSON line from client.
         std::string reqLine;
@@ -327,7 +379,7 @@ bool IpcServer::SendCommandToPipe(const std::wstring& pipeName,
             0,
             nullptr,
             OPEN_EXISTING,
-            0,
+            FILE_FLAG_OVERLAPPED,
             nullptr));
         if (hPipe.is_valid()) {
             break;
@@ -353,21 +405,85 @@ bool IpcServer::SendCommandToPipe(const std::wstring& pipeName,
         }
     }
 
+    wil::unique_event ioEvent;
+    ioEvent.create(wil::EventOptions::ManualReset);
+
     std::string payload = jsonLine;
     if (payload.empty() || payload.back() != '\n') {
         payload.push_back('\n');
     }
 
-    DWORD written = 0;
-    if (!WriteFile(hPipe.get(), payload.data(), static_cast<DWORD>(payload.size()), &written, nullptr) ||
-        written != payload.size()) {
-        return false;
+    size_t writeOffset = 0;
+    while (writeOffset < payload.size()) {
+        const ULONGLONG now = GetTickCount64();
+        if (now >= deadline) {
+            return false;
+        }
+        const DWORD remaining = static_cast<DWORD>(deadline - now);
+        ResetEvent(ioEvent.get());
+        OVERLAPPED writeOv{};
+        writeOv.hEvent = ioEvent.get();
+        DWORD written = 0;
+        const DWORD toWrite = static_cast<DWORD>(payload.size() - writeOffset);
+        BOOL ok = WriteFile(hPipe.get(), payload.data() + writeOffset, toWrite, &written, &writeOv);
+        if (!ok) {
+            if (GetLastError() != ERROR_IO_PENDING) {
+                return false;
+            }
+            if (WaitForSingleObject(ioEvent.get(), remaining) != WAIT_OBJECT_0) {
+                CancelIoEx(hPipe.get(), &writeOv);
+                DWORD dummy = 0;
+                GetOverlappedResult(hPipe.get(), &writeOv, &dummy, TRUE);
+                return false;
+            }
+            if (!GetOverlappedResult(hPipe.get(), &writeOv, &written, FALSE)) {
+                return false;
+            }
+        }
+        if (written == 0) {
+            return false;
+        }
+        writeOffset += written;
     }
 
     std::string resp;
     char buf[4096];
-    DWORD bytesRead = 0;
-    while (ReadFile(hPipe.get(), buf, sizeof(buf), &bytesRead, nullptr) && bytesRead > 0) {
+    for (;;) {
+        const ULONGLONG now = GetTickCount64();
+        if (now >= deadline) {
+            return false;
+        }
+        const DWORD remaining = static_cast<DWORD>(deadline - now);
+        ResetEvent(ioEvent.get());
+        OVERLAPPED readOv{};
+        readOv.hEvent = ioEvent.get();
+        DWORD bytesRead = 0;
+        BOOL ok = ReadFile(hPipe.get(), buf, sizeof(buf), &bytesRead, &readOv);
+        if (!ok) {
+            const DWORD err = GetLastError();
+            if (err == ERROR_IO_PENDING) {
+                if (WaitForSingleObject(ioEvent.get(), remaining) != WAIT_OBJECT_0) {
+                    CancelIoEx(hPipe.get(), &readOv);
+                    DWORD dummy = 0;
+                    GetOverlappedResult(hPipe.get(), &readOv, &dummy, TRUE);
+                    return false;
+                }
+                if (!GetOverlappedResult(hPipe.get(), &readOv, &bytesRead, FALSE)) {
+                    const DWORD rerr = GetLastError();
+                    if (rerr == ERROR_BROKEN_PIPE || rerr == ERROR_PIPE_NOT_CONNECTED) {
+                        break;
+                    }
+                    return false;
+                }
+            } else if (err == ERROR_BROKEN_PIPE || err == ERROR_PIPE_NOT_CONNECTED) {
+                break;
+            } else {
+                return false;
+            }
+        }
+        if (bytesRead == 0) {
+            break;
+        }
         resp.append(buf, bytesRead);
         const size_t nl = resp.find('\n');
         if (nl != std::string::npos) {

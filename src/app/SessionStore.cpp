@@ -1,44 +1,14 @@
 #include "app/SessionStore.h"
 
+#include "app/AtomicFile.h"
+#include "app/TextUtils.h"
+
 #include <nlohmann/json.hpp>
-#include <wil/resource.h>
 
 #include <algorithm>
-#include <fstream>
-#include <sstream>
 
 namespace etab {
 namespace {
-
-std::string WideToUtf8(const std::wstring& wide) {
-    if (wide.empty()) {
-        return {};
-    }
-    int len = WideCharToMultiByte(
-        CP_UTF8, 0, wide.data(), static_cast<int>(wide.size()), nullptr, 0, nullptr, nullptr);
-    if (len <= 0) {
-        return {};
-    }
-    std::string utf8(static_cast<size_t>(len), '\0');
-    WideCharToMultiByte(
-        CP_UTF8, 0, wide.data(), static_cast<int>(wide.size()), utf8.data(), len, nullptr, nullptr);
-    return utf8;
-}
-
-std::wstring Utf8ToWide(const std::string& utf8) {
-    if (utf8.empty()) {
-        return {};
-    }
-    int len = MultiByteToWideChar(
-        CP_UTF8, 0, utf8.data(), static_cast<int>(utf8.size()), nullptr, 0);
-    if (len <= 0) {
-        return {};
-    }
-    std::wstring wide(static_cast<size_t>(len), L'\0');
-    MultiByteToWideChar(
-        CP_UTF8, 0, utf8.data(), static_cast<int>(utf8.size()), wide.data(), len);
-    return wide;
-}
 
 void ParseTabsArray(const nlohmann::json& arr, std::vector<SavedTab>& out) {
     if (!arr.is_array()) {
@@ -159,67 +129,11 @@ nlohmann::json SerializeSessionJson(const SessionState& state, bool includeWindo
     return j;
 }
 
-bool WriteStringAtomic(const std::filesystem::path& path, const std::string& data) {
-    std::error_code ec;
-    if (path.has_parent_path()) {
-        std::filesystem::create_directories(path.parent_path(), ec);
-    }
-
-    std::filesystem::path tmpPath = path;
-    tmpPath += L".tmp";
-
-    wil::unique_hfile hFile(CreateFileW(
-        tmpPath.c_str(),
-        GENERIC_WRITE,
-        0,
-        nullptr,
-        CREATE_ALWAYS,
-        FILE_ATTRIBUTE_NORMAL,
-        nullptr));
-    if (!hFile.is_valid()) {
-        return false;
-    }
-
-    DWORD written = 0;
-    const DWORD total = static_cast<DWORD>(data.size());
-    if (total > 0 && (!WriteFile(hFile.get(), data.data(), total, &written, nullptr) || written != total)) {
-        hFile.reset();
-        DeleteFileW(tmpPath.c_str());
-        return false;
-    }
-
-    if (!FlushFileBuffers(hFile.get())) {
-        hFile.reset();
-        DeleteFileW(tmpPath.c_str());
-        return false;
-    }
-
-    hFile.reset();
-    if (!MoveFileExW(tmpPath.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-        DeleteFileW(tmpPath.c_str());
-        return false;
-    }
-
-    return true;
-}
-
 }  // namespace
 
 SessionState LoadSession(const std::filesystem::path& path) {
-    std::error_code ec;
-    if (!std::filesystem::exists(path, ec)) {
-        return {};
-    }
-
-    std::ifstream ifs(path, std::ios::binary);
-    if (!ifs.is_open()) {
-        return {};
-    }
-
-    std::ostringstream ss;
-    ss << ifs.rdbuf();
-    const std::string content = ss.str();
-    if (content.empty()) {
+    std::string content;
+    if (!ReadFileToString(path, &content) || content.empty()) {
         return {};
     }
 
@@ -227,6 +141,7 @@ SessionState LoadSession(const std::filesystem::path& path) {
         const auto j = nlohmann::json::parse(content);
         return ParseSessionJson(j);
     } catch (...) {
+        BackupCorruptFile(path);
         return SessionState{};
     }
 }
@@ -238,18 +153,8 @@ bool SaveSessionAtomic(const std::filesystem::path& path, const SessionState& st
 
 std::vector<WorkspaceProfile> LoadWorkspaces(const std::filesystem::path& path) {
     std::vector<WorkspaceProfile> result;
-    std::error_code ec;
-    if (!std::filesystem::exists(path, ec)) {
-        return result;
-    }
-    std::ifstream ifs(path, std::ios::binary);
-    if (!ifs.is_open()) {
-        return result;
-    }
-    std::ostringstream ss;
-    ss << ifs.rdbuf();
-    const std::string content = ss.str();
-    if (content.empty()) {
+    std::string content;
+    if (!ReadFileToString(path, &content) || content.empty()) {
         return result;
     }
 
@@ -270,6 +175,7 @@ std::vector<WorkspaceProfile> LoadWorkspaces(const std::filesystem::path& path) 
             result.push_back(std::move(prof));
         }
     } catch (...) {
+        BackupCorruptFile(path);
         return {};
     }
     return result;

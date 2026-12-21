@@ -70,7 +70,11 @@ private:
     ULONGLONG m_lastClickTime = 0;
     POINT m_lastClickPt{};
     HWND m_lastClickHwnd = nullptr;
-    bool m_lastClickWasBlank = false;
+    bool m_hasPendingClick = false;
+
+    std::wstring m_midDownItemName;
+    POINT m_midDownPt{};
+    HWND m_midDownHwnd = nullptr;
 };
 
 }  // namespace etab

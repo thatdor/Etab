@@ -1,5 +1,7 @@
 #include "shell/TabSession.h"
 
+#include "app/I18n.h"
+
 #include <shlobj.h>
 
 #include <algorithm>
@@ -210,6 +212,18 @@ void TabSession::Hibernate() {
             }
         }
         m_savedSelectedFilePath = std::move(saved);
+
+        if (m_browser) {
+            wil::com_ptr<IFolderView2> folderView;
+            if (SUCCEEDED(m_browser->GetCurrentView(IID_PPV_ARGS(&folderView))) && folderView) {
+                FOLDERVIEWMODE vm = FVM_AUTO;
+                int iconSz = -1;
+                if (SUCCEEDED(folderView->GetViewModeAndIconSize(&vm, &iconSz))) {
+                    m_savedViewMode = vm;
+                    m_savedIconSize = iconSz;
+                }
+            }
+        }
     }
     Destroy();
 }
@@ -259,7 +273,7 @@ void TabSession::ApplyPaneVisibility(const PaneVisibilityConfig& vis, HWND paren
     }
 
     const bool hadFocus = IsFileViewFocused();
-    Destroy();
+    Hibernate();
     if (EnsureInitialized(parentHwnd, bounds)) {
         SetVisible(true);
         if (hadFocus) {
@@ -501,12 +515,13 @@ bool TabSession::CreateNewFolder(std::wstring* outCreatedPath) {
     }
 
     const std::filesystem::path dir(CurrentFileSystemPath());
+    const std::wstring baseName = Tr(L"新建文件夹", L"New folder");
     std::error_code ec;
-    std::filesystem::path candidate = dir / L"新建文件夹";
+    std::filesystem::path candidate = dir / baseName;
     if (std::filesystem::exists(candidate, ec)) {
         bool found = false;
         for (int n = 2; n <= 999; ++n) {
-            candidate = dir / (L"新建文件夹 (" + std::to_wstring(n) + L")");
+            candidate = dir / (baseName + L" (" + std::to_wstring(n) + L")");
             ec.clear();
             if (!std::filesystem::exists(candidate, ec)) {
                 found = true;
@@ -560,6 +575,14 @@ bool TabSession::GoUp() {
     if (!m_browser) {
         return false;
     }
+    const std::wstring prevFs = CurrentFileSystemPath();
+    const bool selectPrev = (prevFs.size() > 3);
+    if (selectPrev) {
+        ClearPendingSelection();
+        m_pendingSelectFilePath = prevFs;
+        m_pendingSelectRetries = 0;
+        m_pendingSelectEdit = false;
+    }
     if (SUCCEEDED(BrowseToIdListProgrammatic(nullptr, SBSP_PARENT))) {
         return true;
     }
@@ -569,8 +592,13 @@ bool TabSession::GoUp() {
         UniquePidl parentPidl = ClonePidl(m_currentPidl.get());
         if (parentPidl && ILRemoveLastID(parentPidl.get()) &&
             !ILIsEqual(parentPidl.get(), m_currentPidl.get())) {
-            return SUCCEEDED(BrowseToIdListProgrammatic(parentPidl.get(), SBSP_ABSOLUTE));
+            if (SUCCEEDED(BrowseToIdListProgrammatic(parentPidl.get(), SBSP_ABSOLUTE))) {
+                return true;
+            }
         }
+    }
+    if (selectPrev) {
+        ClearPendingSelection();
     }
     return false;
 }
@@ -680,6 +708,15 @@ void TabSession::OnNavigationComplete(PCIDLIST_ABSOLUTE pidl) {
     m_pendingHistoryOp = PendingHistoryOp::Normal;
     m_pendingHistoryTarget = -1;
 
+    if (m_savedViewMode.has_value() && m_browser) {
+        wil::com_ptr<IFolderView2> folderView;
+        if (SUCCEEDED(m_browser->GetCurrentView(IID_PPV_ARGS(&folderView))) && folderView) {
+            folderView->SetViewModeAndIconSize(*m_savedViewMode, m_savedIconSize);
+        }
+        m_savedViewMode.reset();
+        m_savedIconSize = -1;
+    }
+
     ++m_navCompleteCount;
     if (!m_pendingSelectFilePath.empty()) {
         m_pendingSelectRetries = 0;
@@ -704,6 +741,7 @@ void TabSession::ClearPendingSelection() {
         KillTimer(m_containerHwnd, kPendingSelectTimerId);
     }
     m_pendingSelectFilePath.clear();
+    m_pendingSelectChildPidl.reset();
     m_pendingSelectRetries = 0;
     m_pendingSelectEdit = false;
 }
@@ -714,22 +752,60 @@ void TabSession::TryApplyPendingSelection() {
         return;
     }
 
-    const std::wstring targetName =
-        std::filesystem::path(StripTrailingSlashForTarget(m_pendingSelectFilePath)).filename().wstring();
-    SelectFileInCurrentView(m_pendingSelectFilePath, m_pendingSelectEdit);
-
-    const std::wstring selected = SelectedItemName();
-    if (!selected.empty() && _wcsicmp(selected.c_str(), targetName.c_str()) == 0) {
-        if (!m_pendingSelectEdit) {
-            FocusView();
-        }
+    const std::wstring cleanPath = StripTrailingSlashForTarget(m_pendingSelectFilePath);
+    if (m_pendingSelectRetries >= 5 && !m_pendingSelectEdit &&
+        GetFileAttributesW(cleanPath.c_str()) == INVALID_FILE_ATTRIBUTES) {
         ClearPendingSelection();
         return;
     }
 
-    if (m_containerHwnd && IsWindow(m_containerHwnd) && m_pendingSelectRetries < 160) {
+    const std::wstring targetName = std::filesystem::path(cleanPath).filename().wstring();
+    bool selectedOk = false;
+    if (m_pendingSelectChildPidl && m_browser) {
+        wil::com_ptr<IFolderView2> folderView;
+        if (SUCCEEDED(m_browser->GetCurrentView(IID_PPV_ARGS(&folderView))) && folderView) {
+            PCUITEMID_CHILD childPidl = ILFindLastID(m_pendingSelectChildPidl.get());
+            if (childPidl) {
+                DWORD flags = SVSI_SELECT | SVSI_DESELECTOTHERS | SVSI_ENSUREVISIBLE | SVSI_FOCUSED;
+                if (m_pendingSelectEdit) {
+                    FocusView();
+                    flags |= SVSI_EDIT;
+                }
+                selectedOk = SUCCEEDED(folderView->SelectAndPositionItems(1, &childPidl, nullptr, flags));
+            }
+        }
+    } else {
+        if (m_browser && !targetName.empty()) {
+            wil::com_ptr<IFolderView2> folderView;
+            wil::com_ptr<IShellFolder> shellFolder;
+            if (SUCCEEDED(m_browser->GetCurrentView(IID_PPV_ARGS(&folderView))) && folderView &&
+                SUCCEEDED(folderView->GetFolder(IID_PPV_ARGS(&shellFolder))) && shellFolder) {
+                PIDLIST_RELATIVE rawRel = nullptr;
+                std::wstring nameCopy = targetName;
+                if (SUCCEEDED(shellFolder->ParseDisplayName(
+                        nullptr, nullptr, nameCopy.data(), nullptr, &rawRel, nullptr)) && rawRel) {
+                    m_pendingSelectChildPidl.reset(rawRel);
+                }
+            }
+        }
+        selectedOk = SelectFileInCurrentView(m_pendingSelectFilePath, m_pendingSelectEdit);
+    }
+
+    if (selectedOk) {
+        const std::wstring selected = SelectedItemName();
+        if (!selected.empty() && _wcsicmp(selected.c_str(), targetName.c_str()) == 0) {
+            if (!m_pendingSelectEdit) {
+                FocusView();
+            }
+            ClearPendingSelection();
+            return;
+        }
+    }
+
+    if (m_containerHwnd && IsWindow(m_containerHwnd) && m_pendingSelectRetries < 45) {
         ++m_pendingSelectRetries;
-        SetTimer(m_containerHwnd, kPendingSelectTimerId, 30, nullptr);
+        const UINT delayMs = (m_pendingSelectRetries < 10) ? 30 : ((m_pendingSelectRetries < 25) ? 60 : 120);
+        SetTimer(m_containerHwnd, kPendingSelectTimerId, delayMs, nullptr);
     } else {
         ClearPendingSelection();
     }
@@ -837,6 +913,59 @@ std::vector<ViewItemEntry> TabSession::EnumerateCurrentViewItems(size_t maxItems
     if (!m_browser || maxItems == 0) {
         return result;
     }
+
+    // Fast path for regular filesystem directories: avoids per-item COM/IShellItem overhead.
+    const std::wstring fsDir = CurrentFileSystemPath();
+    if (!fsDir.empty()) {
+        std::wstring base = fsDir;
+        if (base.back() != L'\\' && base.back() != L'/') {
+            base.push_back(L'\\');
+        }
+        const std::wstring pattern = base + L"*";
+        SHELLSTATE ss{};
+        SHGetSetSettings(&ss, SSF_SHOWALLOBJECTS | SSF_SHOWSUPERHIDDEN, FALSE);
+        const bool showHidden = (ss.fShowAllObjects != FALSE);
+        const bool showSuperHidden = (ss.fShowSuperHidden != FALSE);
+
+        WIN32_FIND_DATAW ffd{};
+        HANDLE hFind = FindFirstFileExW(
+            pattern.c_str(), FindExInfoBasic, &ffd, FindExSearchNameMatch, nullptr, FIND_FIRST_EX_LARGE_FETCH);
+        if (hFind != INVALID_HANDLE_VALUE) {
+            size_t total = 0;
+            const size_t endIndex = startIndex + maxItems;
+            result.reserve(std::min<size_t>(maxItems, 512));
+            do {
+                const wchar_t* name = ffd.cFileName;
+                if (name[0] == L'.' && (name[1] == L'\0' || (name[1] == L'.' && name[2] == L'\0'))) {
+                    continue;
+                }
+                const DWORD attrs = ffd.dwFileAttributes;
+                const bool isHidden = (attrs & FILE_ATTRIBUTE_HIDDEN) != 0;
+                const bool isSystem = (attrs & FILE_ATTRIBUTE_SYSTEM) != 0;
+                if (isHidden && isSystem && !showSuperHidden) {
+                    continue;
+                }
+                if (isHidden && !showHidden) {
+                    continue;
+                }
+                if (total >= startIndex && total < endIndex) {
+                    ViewItemEntry entry;
+                    entry.displayName = name;
+                    entry.parsingName = name;
+                    entry.fullPath = base + name;
+                    entry.isFolder = (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0;
+                    result.push_back(std::move(entry));
+                }
+                ++total;
+            } while (FindNextFileW(hFind, &ffd));
+            FindClose(hFind);
+            if (outTotalCount) {
+                *outTotalCount = total;
+            }
+            return result;
+        }
+    }
+
     wil::com_ptr<IFolderView2> folderView;
     if (FAILED(m_browser->GetCurrentView(IID_PPV_ARGS(&folderView))) || !folderView) {
         return result;

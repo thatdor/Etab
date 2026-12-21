@@ -103,6 +103,7 @@ private:
     std::wstring m_query;
     size_t m_selectedIndex = 0;
     size_t m_scrollOffset = 0;
+    int m_wheelRemainder = 0;
     int m_hoverRow = -1;
 
     bool m_suppressDeactivate = false;

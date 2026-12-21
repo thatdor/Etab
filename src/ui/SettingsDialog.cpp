@@ -37,6 +37,7 @@ constexpr int kIdChkWinE = 2031;
 constexpr int kIdChkStartWithWin = 2032;
 constexpr int kIdChkActivateExisting = 2033;
 constexpr int kIdChkAutoSyncWs = 2034;
+constexpr int kIdChkShowTabIcons = 2035;
 
 struct SettingsState {
     AppConfig cfg;
@@ -47,6 +48,7 @@ struct SettingsState {
 
     UINT dpi = 96;
     wil::unique_hfont font;
+    HWND owner = nullptr;
     HWND hwnd = nullptr;
 
     HWND chkBookmarkBar = nullptr;
@@ -61,6 +63,7 @@ struct SettingsState {
     HWND chkCloseToTray = nullptr;
     HWND chkActivateExisting = nullptr;
     HWND chkAutoSyncWs = nullptr;
+    HWND chkShowTabIcons = nullptr;
     HWND editBmWidth = nullptr;
     HWND comboClipMode = nullptr;
     HWND editMaxLive = nullptr;
@@ -129,6 +132,7 @@ LRESULT CALLBACK SettingsDlgWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
             st->cfg.close_to_tray = isChecked(st->chkCloseToTray);
             st->cfg.activate_existing_tab_on_open = isChecked(st->chkActivateExisting);
             st->cfg.auto_sync_active_workspace = isChecked(st->chkAutoSyncWs);
+            st->cfg.show_tab_icons = isChecked(st->chkShowTabIcons);
 
             st->cfg.bookmark_max_width_dip = std::clamp(
                 ParseIntOr(GetCtrlText(st->editBmWidth), st->cfg.bookmark_max_width_dip),
@@ -170,12 +174,18 @@ LRESULT CALLBACK SettingsDlgWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
 
             st->accepted = true;
             st->done = true;
+            if (st->owner && IsWindow(st->owner)) {
+                EnableWindow(st->owner, TRUE);
+            }
             DestroyWindow(hwnd);
             return 0;
         }
         if (id == kIdCancel || id == IDCANCEL) {
             st->accepted = false;
             st->done = true;
+            if (st->owner && IsWindow(st->owner)) {
+                EnableWindow(st->owner, TRUE);
+            }
             DestroyWindow(hwnd);
             return 0;
         }
@@ -185,6 +195,9 @@ LRESULT CALLBACK SettingsDlgWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
     case WM_CLOSE:
         st->accepted = false;
         st->done = true;
+        if (st->owner && IsWindow(st->owner)) {
+            EnableWindow(st->owner, TRUE);
+        }
         DestroyWindow(hwnd);
         return 0;
 
@@ -227,7 +240,8 @@ std::optional<SettingsDialogResult> ShowSettingsDialog(
     st.cfg = currentConfig;
     st.folderTakeover = currentFolderTakeover;
     st.startWithWindows = currentStartWithWindows;
-    st.dpi = (owner && IsWindow(owner)) ? GetDpiForWindow(owner) : 96;
+    st.owner = (owner && IsWindow(owner)) ? owner : nullptr;
+    st.dpi = st.owner ? GetDpiForWindow(st.owner) : 96;
     if (st.dpi == 0) st.dpi = 96;
 
     LOGFONTW lf{};
@@ -239,7 +253,7 @@ std::optional<SettingsDialogResult> ShowSettingsDialog(
     st.font.reset(CreateFontIndirectW(&lf));
 
     const int clientW = ScaleDip(520, st.dpi);
-    const int clientH = ScaleDip(648, st.dpi);
+    const int clientH = ScaleDip(676, st.dpi);
     const DWORD style = WS_POPUP | WS_CAPTION | WS_SYSMENU;
     const DWORD exStyle = WS_EX_DLGMODALFRAME;
 
@@ -255,6 +269,14 @@ std::optional<SettingsDialogResult> ShowSettingsDialog(
         GetWindowRect(owner, &ownerRc);
         x = ownerRc.left + ((ownerRc.right - ownerRc.left) - winW) / 2;
         y = ownerRc.top + ((ownerRc.bottom - ownerRc.top) - winH) / 2;
+
+        HMONITOR mon = MonitorFromWindow(owner, MONITOR_DEFAULTTONEAREST);
+        MONITORINFO mi{sizeof(mi)};
+        if (GetMonitorInfoW(mon, &mi)) {
+            const RECT& wa = mi.rcWork;
+            x = std::clamp<int>(x, wa.left, std::max<int>(wa.left, wa.right - winW));
+            y = std::clamp<int>(y, wa.top, std::max<int>(wa.top, wa.bottom - winH));
+        }
     }
 
     HWND dlg = CreateWindowExW(
@@ -348,6 +370,8 @@ std::optional<SettingsDialogResult> ShowSettingsDialog(
                                       kIdChkActivateExisting, st.cfg.activate_existing_tab_on_open);
     st.chkAutoSyncWs = addCheck(Tr(L"切换工作区后自动同步修改到该工作区", L"Auto-sync changes into active workspace"),
                                 kIdChkAutoSyncWs, st.cfg.auto_sync_active_workspace);
+    st.chkShowTabIcons = addCheck(Tr(L"标签页标题显示图标", L"Show icons in tab titles"),
+                                  kIdChkShowTabIcons, st.cfg.show_tab_icons);
 
     yPos += ScaleDip(4, st.dpi);
 
@@ -498,15 +522,28 @@ std::optional<SettingsDialogResult> ShowSettingsDialog(
     }
 
     MSG msg{};
-    while (!st.done && GetMessageW(&msg, nullptr, 0, 0) > 0) {
+    BOOL gm = 0;
+    while (!st.done && (gm = GetMessageW(&msg, nullptr, 0, 0)) > 0) {
         if (msg.message == WM_KEYDOWN) {
-            if (msg.wParam == VK_RETURN) {
-                SendMessageW(dlg, WM_COMMAND, MAKEWPARAM(kIdOk, 0), 0);
-                continue;
+            const HWND focus = GetFocus();
+            bool inDroppedCombo = false;
+            for (HWND cur = focus; cur && cur != dlg; cur = GetParent(cur)) {
+                wchar_t cls[32]{};
+                if (GetClassNameW(cur, cls, static_cast<int>(std::size(cls))) > 0 &&
+                    _wcsicmp(cls, L"ComboBox") == 0) {
+                    inDroppedCombo = (SendMessageW(cur, CB_GETDROPPEDSTATE, 0, 0) != 0);
+                    break;
+                }
             }
-            if (msg.wParam == VK_ESCAPE) {
-                SendMessageW(dlg, WM_COMMAND, MAKEWPARAM(kIdCancel, 0), 0);
-                continue;
+            if (!inDroppedCombo) {
+                if (msg.wParam == VK_RETURN && GetDlgCtrlID(focus) != kIdCancel) {
+                    SendMessageW(dlg, WM_COMMAND, MAKEWPARAM(kIdOk, 0), 0);
+                    continue;
+                }
+                if (msg.wParam == VK_ESCAPE) {
+                    SendMessageW(dlg, WM_COMMAND, MAKEWPARAM(kIdCancel, 0), 0);
+                    continue;
+                }
             }
         }
         if (!IsDialogMessageW(dlg, &msg)) {
@@ -515,9 +552,18 @@ std::optional<SettingsDialogResult> ShowSettingsDialog(
         }
     }
 
+    if (gm == 0) {
+        PostQuitMessage(static_cast<int>(msg.wParam));
+    }
+
     if (owner && IsWindow(owner)) {
         EnableWindow(owner, TRUE);
-        SetActiveWindow(owner);
+        if (gm != 0) {
+            SetActiveWindow(owner);
+        }
+    }
+    if (st.hwnd && IsWindow(st.hwnd)) {
+        DestroyWindow(st.hwnd);
     }
 
     if (!st.accepted) {

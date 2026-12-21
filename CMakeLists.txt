@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(Etab VERSION 0.2.1 LANGUAGES CXX RC)
+project(Etab VERSION 0.3.0 LANGUAGES CXX RC)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -25,6 +25,8 @@ FetchContent_Declare(
 FetchContent_MakeAvailable(wil nlohmann_json)
 
 add_library(etab_core STATIC
+  src/app/TextUtils.cpp
+  src/app/AtomicFile.cpp
   src/app/AppConfig.cpp
   src/app/I18n.cpp
   src/app/SessionStore.cpp
@@ -37,13 +39,16 @@ add_library(etab_core STATIC
   src/shell/TabSession.cpp
   src/search/PinyinIndex.cpp
   src/search/EverythingClient.cpp
+  src/search/FolderSizeCalculator.cpp
   src/ui/Theme.cpp
   src/ui/TabStrip.cpp
+  src/ui/AddressAutocomplete.cpp
   src/ui/NavBar.cpp
   src/ui/InputDialog.cpp
   src/ui/SettingsDialog.cpp
   src/ui/BookmarkPopupMenu.cpp
   src/ui/BookmarkBar.cpp
+  src/ui/FolderSizePanel.cpp
   src/ui/QuickSearchOverlay.cpp
   src/ui/CommandPaletteOverlay.cpp
   src/ui/MainWindow.cpp
@@ -94,6 +99,7 @@ target_link_libraries(etab_core PUBLIC
   propsys
   gdi32
   user32
+  advapi32
   uiautomationcore
 )
 

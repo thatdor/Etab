@@ -5,23 +5,57 @@
 #include <shobjidl.h>
 #include <wil/com.h>
 
+#include <algorithm>
+#include <cwctype>
 #include <filesystem>
 
 namespace etab {
+namespace {
+
+std::wstring NormalizeFsPathForGuard(std::wstring_view path) {
+    std::wstring s(path);
+    for (auto& ch : s) {
+        if (ch == L'/') ch = L'\\';
+        else ch = static_cast<wchar_t>(std::towlower(ch));
+    }
+    while (s.size() > 3 && s.back() == L'\\') {
+        s.pop_back();
+    }
+    return s;
+}
+
+bool TryGetVolumePath(const std::wstring& path, std::wstring* out) {
+    size_t cap = std::max<size_t>(MAX_PATH, path.size() + 2);
+    while (cap <= 32768) {
+        std::wstring buf(cap, L'\0');
+        if (GetVolumePathNameW(path.c_str(), buf.data(), static_cast<DWORD>(buf.size()))) {
+            buf.resize(wcslen(buf.c_str()));
+            *out = std::move(buf);
+            return true;
+        }
+        const DWORD err = GetLastError();
+        if (err == ERROR_FILENAME_EXCED_RANGE || err == ERROR_INSUFFICIENT_BUFFER) {
+            cap *= 2;
+            continue;
+        }
+        return false;
+    }
+    return false;
+}
+
+}  // namespace
 
 bool AreOnSameVolume(std::wstring_view pathA, std::wstring_view pathB) {
     if (pathA.empty() || pathB.empty()) {
         return false;
     }
-    std::wstring a(pathA);
-    std::wstring b(pathB);
-    wchar_t volA[MAX_PATH]{};
-    wchar_t volB[MAX_PATH]{};
-    if (!GetVolumePathNameW(a.c_str(), volA, MAX_PATH) ||
-        !GetVolumePathNameW(b.c_str(), volB, MAX_PATH)) {
+    std::wstring volA;
+    std::wstring volB;
+    if (!TryGetVolumePath(std::wstring(pathA), &volA) ||
+        !TryGetVolumePath(std::wstring(pathB), &volB)) {
         return false;
     }
-    return _wcsicmp(volA, volB) == 0;
+    return _wcsicmp(volA.c_str(), volB.c_str()) == 0;
 }
 
 bool TransferFilesToFolder(HWND ownerHwnd,
@@ -59,10 +93,21 @@ bool TransferFilesToFolder(HWND ownerHwnd,
         fileOp->SetOwnerWindow(ownerHwnd);
     }
 
+    const std::wstring destNorm = NormalizeFsPathForGuard(destFolder);
     size_t queuedCount = 0;
     for (const auto& src : sourcePaths) {
         if (src.empty()) {
             continue;
+        }
+        if (move) {
+            const std::wstring srcNorm = NormalizeFsPathForGuard(src);
+            if (!srcNorm.empty() &&
+                (destNorm == srcNorm ||
+                 (destNorm.size() > srcNorm.size() &&
+                  destNorm.compare(0, srcNorm.size(), srcNorm) == 0 &&
+                  destNorm[srcNorm.size()] == L'\\'))) {
+                continue;
+            }
         }
         wil::com_ptr<IShellItem> srcItem;
         if (FAILED(SHCreateItemFromParsingName(src.c_str(), nullptr, IID_PPV_ARGS(&srcItem))) || !srcItem) {

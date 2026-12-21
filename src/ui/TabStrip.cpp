@@ -18,8 +18,10 @@ namespace {
 constexpr wchar_t kTabStripClassName[] = L"EtabTabStrip";
 constexpr int kBaseHeightDip = 30;
 constexpr int kPinnedTabWidthDip = 34;
-constexpr int kTabMinWidthDip = 88;
-constexpr int kTabMaxWidthDip = 220;
+constexpr int kTabCompactMinDip = 48;
+constexpr int kTabShrinkMinWithIconDip = 72;
+constexpr int kTabShrinkMinNoIconDip = 56;
+constexpr int kTabMaxWidthDip = 240;
 constexpr int kNewBtnWidthDip = 28;
 constexpr int kListBtnWidthDip = 24;
 constexpr int kCaptionBtnWidthDip = 46;
@@ -91,12 +93,28 @@ public:
         m_hasFiles = false;
         if (pDataObj) {
             FORMATETC fmt{CF_HDROP, nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL};
-            if (pDataObj->QueryGetData(&fmt) == S_OK) {
-                auto files = ExtractDropFiles(pDataObj);
-                if (!files.empty()) {
-                    m_hasFiles = true;
-                    m_firstFile = files.front();
+            STGMEDIUM stg{};
+            if (SUCCEEDED(pDataObj->GetData(&fmt, &stg))) {
+                if (stg.tymed == TYMED_HGLOBAL && stg.hGlobal) {
+                    HDROP hDrop = static_cast<HDROP>(GlobalLock(stg.hGlobal));
+                    if (hDrop) {
+                        const UINT count = DragQueryFileW(hDrop, 0xFFFFFFFF, nullptr, 0);
+                        if (count > 0) {
+                            m_hasFiles = true;
+                            const UINT len = DragQueryFileW(hDrop, 0, nullptr, 0);
+                            if (len > 0) {
+                                m_firstFile.resize(len + 1);
+                                if (DragQueryFileW(hDrop, 0, m_firstFile.data(), len + 1) > 0) {
+                                    m_firstFile.resize(len);
+                                } else {
+                                    m_firstFile.clear();
+                                }
+                            }
+                        }
+                        GlobalUnlock(stg.hGlobal);
+                    }
                 }
+                ReleaseStgMedium(&stg);
             }
         }
         return DragOver(grfKeyState, pt, pdwEffect);
@@ -104,6 +122,7 @@ public:
 
     IFACEMETHODIMP DragOver(DWORD grfKeyState, POINTL pt, DWORD* pdwEffect) noexcept override {
         if (!pdwEffect) return E_POINTER;
+        const DWORD allowed = *pdwEffect;
         *pdwEffect = DROPEFFECT_NONE;
         if (!m_owner || !m_hasFiles || !m_owner->m_hwnd) {
             return S_OK;
@@ -126,16 +145,23 @@ public:
         }
         if (destPath.empty()) {
             // Even if tab isn't a filesystem folder (e.g. This PC), allow hover auto-switch!
-            *pdwEffect = DROPEFFECT_NONE;
             return S_OK;
         }
 
+        bool wantMove = false;
         if (grfKeyState & MK_CONTROL) {
-            *pdwEffect = DROPEFFECT_COPY;
+            wantMove = false;
         } else if (grfKeyState & MK_SHIFT) {
-            *pdwEffect = DROPEFFECT_MOVE;
+            wantMove = true;
         } else {
-            *pdwEffect = AreOnSameVolume(m_firstFile, destPath) ? DROPEFFECT_MOVE : DROPEFFECT_COPY;
+            wantMove = AreOnSameVolume(m_firstFile, destPath);
+        }
+        if (wantMove && (allowed & DROPEFFECT_MOVE)) {
+            *pdwEffect = DROPEFFECT_MOVE;
+        } else if (allowed & DROPEFFECT_COPY) {
+            *pdwEffect = DROPEFFECT_COPY;
+        } else if (allowed & DROPEFFECT_MOVE) {
+            *pdwEffect = DROPEFFECT_MOVE;
         }
         return S_OK;
     }
@@ -151,6 +177,7 @@ public:
 
     IFACEMETHODIMP Drop(IDataObject* pDataObj, DWORD grfKeyState, POINTL pt, DWORD* pdwEffect) noexcept override {
         if (!pdwEffect) return E_POINTER;
+        const DWORD allowed = *pdwEffect;
         *pdwEffect = DROPEFFECT_NONE;
         if (!m_owner || !pDataObj || !m_owner->m_hwnd) {
             return S_OK;
@@ -178,18 +205,26 @@ public:
             return S_OK;
         }
 
-        bool isMove = false;
+        bool wantMove = false;
         if (grfKeyState & MK_CONTROL) {
-            isMove = false;
+            wantMove = false;
         } else if (grfKeyState & MK_SHIFT) {
-            isMove = true;
+            wantMove = true;
         } else {
-            isMove = AreOnSameVolume(files.front(), destPath);
+            wantMove = AreOnSameVolume(files.front(), destPath);
         }
 
-        *pdwEffect = isMove ? DROPEFFECT_MOVE : DROPEFFECT_COPY;
-        if (m_owner->m_callbacks.onDropFilesOnTab) {
-            m_owner->m_callbacks.onDropFilesOnTab(hit.index, files, isMove);
+        DWORD effect = DROPEFFECT_NONE;
+        if (wantMove && (allowed & DROPEFFECT_MOVE)) {
+            effect = DROPEFFECT_MOVE;
+        } else if (allowed & DROPEFFECT_COPY) {
+            effect = DROPEFFECT_COPY;
+        } else if (allowed & DROPEFFECT_MOVE) {
+            effect = DROPEFFECT_MOVE;
+        }
+        *pdwEffect = effect;
+        if (effect != DROPEFFECT_NONE && m_owner->m_callbacks.onDropFilesOnTab) {
+            m_owner->m_callbacks.onDropFilesOnTab(hit.index, files, effect == DROPEFFECT_MOVE);
         }
         m_hasFiles = false;
         m_firstFile.clear();
@@ -323,7 +358,7 @@ bool TabStrip::Create(HWND parentHwnd, UINT dpi, TabStripCallbacks callbacks) {
         ti.uId = reinterpret_cast<UINT_PTR>(m_hwnd);
         ti.lpszText = const_cast<LPWSTR>(L"");
         SendMessageW(m_tooltipHwnd, TTM_ADDTOOLW, 0, reinterpret_cast<LPARAM>(&ti));
-        SendMessageW(m_tooltipHwnd, TTM_SETMAXTIPWIDTH, 0, 520);
+        SendMessageW(m_tooltipHwnd, TTM_SETMAXTIPWIDTH, 0, Scale(520));
     }
 
     m_dropTarget = new DropTarget(this);
@@ -345,6 +380,9 @@ void TabStrip::SetDpi(UINT dpi) {
     m_dpi = dpi ? dpi : 96;
     RebuildFont();
     RecomputeLayouts();
+    if (m_tooltipHwnd && IsWindow(m_tooltipHwnd)) {
+        SendMessageW(m_tooltipHwnd, TTM_SETMAXTIPWIDTH, 0, Scale(520));
+    }
     if (m_hwnd) {
         InvalidateRect(m_hwnd, nullptr, FALSE);
     }
@@ -357,6 +395,24 @@ void TabStrip::SetItems(std::vector<TabStripItem> items) {
     if (m_hwnd) {
         InvalidateRect(m_hwnd, nullptr, FALSE);
     }
+}
+
+void TabStrip::SetShowTabIcons(bool show) {
+    if (m_showTabIcons != show) {
+        m_showTabIcons = show;
+        RecomputeLayouts();
+        EnsureActiveTabVisible();
+        if (m_hwnd) {
+            InvalidateRect(m_hwnd, nullptr, FALSE);
+        }
+    }
+}
+
+std::optional<RECT> TabStrip::TabRectAt(size_t index) const noexcept {
+    if (index >= m_layouts.size()) {
+        return std::nullopt;
+    }
+    return m_layouts[index].tabRect;
 }
 
 void TabStrip::SetMaximized(bool maximized) {
@@ -457,21 +513,89 @@ void TabStrip::RecomputeLayouts() {
         }
     }
 
-    const int minTabW = Scale(kTabMinWidthDip);
+    const int compactMinW = Scale(kTabCompactMinDip);
+    const int shrinkMinW = Scale(m_showTabIcons ? kTabShrinkMinWithIconDip : kTabShrinkMinNoIconDip);
     const int maxTabW = Scale(kTabMaxWidthDip);
+    const int iconSize = Scale(16);
+    const int normalChromeW =
+        Scale(8) + (m_showTabIcons ? (iconSize + Scale(6)) : 0) + Scale(4) + Scale(4) + closeSize + Scale(6);
     const int pinnedTotalW = pinnedCount * (pinnedW + gap);
     const int rightReserveNoOverflow = capTotalW + newBtnW + dragReserve;
     const int availNormalNoOverflow = std::max(0, clientW - leftPad - pinnedTotalW - rightReserveNoOverflow);
 
-    int normalTabW = maxTabW;
+    std::vector<int> naturalW(m_items.size(), 0);
+    std::vector<int> floorW(m_items.size(), 0);
+    std::vector<int> tabWidths(m_items.size(), 0);
+
+    int sumNatural = 0;
+    int sumFloor = 0;
     if (normalCount > 0) {
+        HDC hdc = GetDC(m_hwnd);
+        HGDIOBJ oldFont = (hdc && m_font) ? SelectObject(hdc, m_font.get()) : nullptr;
+        for (size_t i = 0; i < m_items.size(); ++i) {
+            if (m_items[i].pinned) {
+                continue;
+            }
+            int textW = 0;
+            if (hdc && !m_items[i].title.empty()) {
+                RECT tr{};
+                DrawTextW(
+                    hdc,
+                    m_items[i].title.c_str(),
+                    static_cast<int>(m_items[i].title.size()),
+                    &tr,
+                    DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
+                textW = tr.right - tr.left;
+            }
+            naturalW[i] = std::clamp(normalChromeW + textW, compactMinW, maxTabW);
+            floorW[i] = std::min(naturalW[i], shrinkMinW);
+            sumNatural += naturalW[i];
+            sumFloor += floorW[i];
+        }
+        if (hdc && oldFont) {
+            SelectObject(hdc, oldFont);
+        }
+        if (hdc) {
+            ReleaseDC(m_hwnd, hdc);
+        }
+
         const int totalGap = std::max(0, normalCount - 1) * gap;
-        const int naturalPerTab = (availNormalNoOverflow - totalGap) / normalCount;
-        if (naturalPerTab < minTabW) {
-            m_hasOverflow = true;
-            normalTabW = minTabW;
+        if (sumNatural + totalGap <= availNormalNoOverflow) {
+            m_hasOverflow = false;
+            for (size_t i = 0; i < m_items.size(); ++i) {
+                if (!m_items[i].pinned) tabWidths[i] = naturalW[i];
+            }
+        } else if (sumFloor + totalGap <= availNormalNoOverflow) {
+            m_hasOverflow = false;
+            const int surplus = availNormalNoOverflow - totalGap - sumFloor;
+            const int totalSlack = std::max(1, sumNatural - sumFloor);
+            int distributed = 0;
+            size_t lastNormalIdx = m_items.size();
+            for (size_t i = 0; i < m_items.size(); ++i) {
+                if (m_items[i].pinned) continue;
+                lastNormalIdx = i;
+                const int slack = naturalW[i] - floorW[i];
+                const int add = (slack > 0) ? MulDiv(surplus, slack, totalSlack) : 0;
+                tabWidths[i] = std::min(naturalW[i], floorW[i] + add);
+                distributed += (tabWidths[i] - floorW[i]);
+            }
+            int leftover = surplus - distributed;
+            if (leftover > 0 && lastNormalIdx < m_items.size()) {
+                for (size_t i = 0; i < m_items.size() && leftover > 0; ++i) {
+                    if (m_items[i].pinned) continue;
+                    const int room = naturalW[i] - tabWidths[i];
+                    if (room > 0) {
+                        const int give = std::min(room, leftover);
+                        tabWidths[i] += give;
+                        leftover -= give;
+                    }
+                }
+            }
         } else {
-            normalTabW = std::clamp(naturalPerTab, minTabW, maxTabW);
+            m_hasOverflow = true;
+            for (size_t i = 0; i < m_items.size(); ++i) {
+                if (!m_items[i].pinned) tabWidths[i] = floorW[i];
+            }
         }
     }
 
@@ -490,7 +614,13 @@ void TabStrip::RecomputeLayouts() {
     }
 
     m_pinnedEndX = leftPad + pinnedTotalW;
-    const int normalTotalW = normalCount > 0 ? (normalCount * normalTabW + (normalCount - 1) * gap) : 0;
+    int normalTotalW = 0;
+    if (normalCount > 0) {
+        for (size_t i = 0; i < m_items.size(); ++i) {
+            if (!m_items[i].pinned) normalTotalW += tabWidths[i];
+        }
+        normalTotalW += (normalCount - 1) * gap;
+    }
     const int normalViewportW = std::max(0, m_scrollViewportRight - m_pinnedEndX);
     m_maxScrollOffsetPx = std::max(0, normalTotalW - normalViewportW);
     m_scrollOffsetPx = std::clamp(m_scrollOffsetPx, 0, m_maxScrollOffsetPx);
@@ -502,7 +632,7 @@ void TabStrip::RecomputeLayouts() {
 
     for (size_t i = 0; i < m_items.size(); ++i) {
         const bool isPinned = m_items[i].pinned;
-        const int w = isPinned ? pinnedW : normalTabW;
+        const int w = isPinned ? pinnedW : tabWidths[i];
         TabLayout layout{};
         if (isPinned) {
             layout.tabRect = RECT{pinnedX, topPad, pinnedX + w, clientH};
@@ -563,7 +693,12 @@ TabStrip::HitResult TabStrip::HitTest(POINT pt) const noexcept {
     }
     for (size_t i = 0; i < m_layouts.size() && i < m_items.size(); ++i) {
         RECT clipped = m_layouts[i].tabRect;
-        if (!m_items[i].pinned && m_hasOverflow) {
+        if (m_items[i].pinned) {
+            clipped.right = std::min<int>(clipped.right, m_scrollViewportRight);
+            if (clipped.right <= clipped.left) {
+                continue;
+            }
+        } else if (m_hasOverflow) {
             clipped.left = std::max<int>(clipped.left, m_pinnedEndX);
             clipped.right = std::min<int>(clipped.right, m_scrollViewportRight);
             if (clipped.right <= clipped.left) {
@@ -622,6 +757,7 @@ void TabStrip::UpdateTooltip(const HitResult& hit) {
     }
     m_lastTooltipText = std::move(tip);
 
+    SendMessageW(m_tooltipHwnd, TTM_POP, 0, 0);
     TOOLINFOW ti{};
     ti.cbSize = sizeof(ti);
     ti.hwnd = m_hwnd;
@@ -739,12 +875,18 @@ void TabStrip::Paint(HDC hdc) {
                 const int iconX = layout.tabRect.left + ((layout.tabRect.right - layout.tabRect.left) - iconSize) / 2;
                 const int iconY = layout.tabRect.top + ((layout.tabRect.bottom - layout.tabRect.top) - iconSize) / 2;
                 DrawIconEx(memDc, iconX, iconY, item.icon, iconSize, iconSize, 0, nullptr, DI_NORMAL);
+            } else if (!item.title.empty()) {
+                RECT chRc = layout.tabRect;
+                SetTextColor(memDc, item.active ? pal.tabTextActive : pal.tabTextInactive);
+                DrawTextW(memDc, item.title.data(), 1, &chRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
             }
         } else {
             int textLeft = layout.tabRect.left + Scale(8);
-            if (item.icon) {
-                const int iconTop = layout.tabRect.top + ((layout.tabRect.bottom - layout.tabRect.top) - iconSize) / 2;
-                DrawIconEx(memDc, textLeft, iconTop, item.icon, iconSize, iconSize, 0, nullptr, DI_NORMAL);
+            if (m_showTabIcons) {
+                if (item.icon) {
+                    const int iconTop = layout.tabRect.top + ((layout.tabRect.bottom - layout.tabRect.top) - iconSize) / 2;
+                    DrawIconEx(memDc, textLeft, iconTop, item.icon, iconSize, iconSize, 0, nullptr, DI_NORMAL);
+                }
                 textLeft += iconSize + Scale(6);
             }
 
@@ -771,11 +913,16 @@ void TabStrip::Paint(HDC hdc) {
         }
     };
 
-    // Draw pinned tabs first
-    for (size_t i = 0; i < m_layouts.size() && i < m_items.size(); ++i) {
-        if (m_items[i].pinned) {
-            drawTab(i);
+    // Draw pinned tabs first, clipped so they never overlap '+'/'v'/caption buttons
+    {
+        const int savedPinDc = SaveDC(memDc);
+        IntersectClipRect(memDc, 0, 0, m_scrollViewportRight, h);
+        for (size_t i = 0; i < m_layouts.size() && i < m_items.size(); ++i) {
+            if (m_items[i].pinned && m_layouts[i].tabRect.left < m_scrollViewportRight) {
+                drawTab(i);
+            }
         }
+        RestoreDC(memDc, savedPinDc);
     }
 
     // Draw scrollable normal tabs inside viewport clip
@@ -962,9 +1109,11 @@ LRESULT TabStrip::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                     for (size_t i = 0; i < m_layouts.size(); ++i) {
                         if (i == m_dragTabIndex) continue;
                         const RECT& r = m_layouts[i].tabRect;
-                        const int mid = (r.left + r.right) / 2;
-                        const bool moveRight = (i > m_dragTabIndex && pt.x > mid);
-                        const bool moveLeft = (i < m_dragTabIndex && pt.x < mid);
+                        const int dragW = m_layouts[m_dragTabIndex].tabRect.right - m_layouts[m_dragTabIndex].tabRect.left;
+                        const int targetW = r.right - r.left;
+                        const int halfMin = std::max(1, std::min(dragW, targetW) / 2);
+                        const bool moveRight = (i > m_dragTabIndex && pt.x > r.right - halfMin);
+                        const bool moveLeft = (i < m_dragTabIndex && pt.x < r.left + halfMin);
                         if ((moveRight || moveLeft) && m_items[i].pinned == m_items[m_dragTabIndex].pinned) {
                             const size_t from = m_dragTabIndex;
                             m_dragTabIndex = i;
@@ -1015,9 +1164,8 @@ LRESULT TabStrip::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
     case WM_LBUTTONDOWN: {
         POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
         HitResult hit = HitTest(pt);
-        if (hit.zone == HitZone::CloseButton && m_callbacks.onCloseTab) {
-            m_callbacks.onCloseTab(hit.index);
-        } else if (hit.zone == HitZone::Tab) {
+        if (hit.zone == HitZone::Tab) {
+            m_pressedButton = {};
             m_mouseDownOnTab = true;
             m_draggingTab = false;
             m_dragTabIndex = hit.index;
@@ -1025,23 +1173,44 @@ LRESULT TabStrip::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             if (m_callbacks.onSelectTab) {
                 m_callbacks.onSelectTab(hit.index);
             }
-        } else if (hit.zone == HitZone::NewTabButton && m_callbacks.onNewTab) {
-            m_callbacks.onNewTab();
-        } else if (hit.zone == HitZone::TabListButton && m_callbacks.onShowTabListMenu) {
-            POINT screenPt{m_tabListBtnRect.right, m_tabListBtnRect.bottom + 2};
-            ClientToScreen(m_hwnd, &screenPt);
-            m_callbacks.onShowTabListMenu(screenPt);
-        } else if (hit.zone == HitZone::MinButton && m_callbacks.onMinimize) {
-            m_callbacks.onMinimize();
-        } else if (hit.zone == HitZone::MaxButton && m_callbacks.onMaximizeRestore) {
-            m_callbacks.onMaximizeRestore();
-        } else if (hit.zone == HitZone::CloseWinButton && m_callbacks.onCloseWindow) {
-            m_callbacks.onCloseWindow();
+        } else if (hit.zone == HitZone::CloseButton ||
+                   hit.zone == HitZone::NewTabButton ||
+                   hit.zone == HitZone::TabListButton ||
+                   hit.zone == HitZone::MinButton ||
+                   hit.zone == HitZone::MaxButton ||
+                   hit.zone == HitZone::CloseWinButton) {
+            m_pressedButton = hit;
+            SetCapture(m_hwnd);
         }
         return 0;
     }
 
     case WM_LBUTTONUP: {
+        if (m_pressedButton.zone != HitZone::None) {
+            const HitResult pressed = m_pressedButton;
+            m_pressedButton = {};
+            ReleaseCapture();
+            POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+            const HitResult hit = HitTest(pt);
+            if (hit.zone == pressed.zone && hit.index == pressed.index) {
+                if (pressed.zone == HitZone::CloseButton && m_callbacks.onCloseTab) {
+                    m_callbacks.onCloseTab(pressed.index);
+                } else if (pressed.zone == HitZone::NewTabButton && m_callbacks.onNewTab) {
+                    m_callbacks.onNewTab();
+                } else if (pressed.zone == HitZone::TabListButton && m_callbacks.onShowTabListMenu) {
+                    POINT screenPt{m_tabListBtnRect.right, m_tabListBtnRect.bottom + 2};
+                    ClientToScreen(m_hwnd, &screenPt);
+                    m_callbacks.onShowTabListMenu(screenPt);
+                } else if (pressed.zone == HitZone::MinButton && m_callbacks.onMinimize) {
+                    m_callbacks.onMinimize();
+                } else if (pressed.zone == HitZone::MaxButton && m_callbacks.onMaximizeRestore) {
+                    m_callbacks.onMaximizeRestore();
+                } else if (pressed.zone == HitZone::CloseWinButton && m_callbacks.onCloseWindow) {
+                    m_callbacks.onCloseWindow();
+                }
+            }
+            return 0;
+        }
         const bool wasDragging = m_draggingTab;
         const size_t draggedIdx = m_dragTabIndex;
         m_mouseDownOnTab = false;
@@ -1061,6 +1230,7 @@ LRESULT TabStrip::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
         if (m_draggingTab && m_callbacks.onTabDragCancel) {
             m_callbacks.onTabDragCancel();
         }
+        m_pressedButton = {};
         m_mouseDownOnTab = false;
         m_draggingTab = false;
         return 0;

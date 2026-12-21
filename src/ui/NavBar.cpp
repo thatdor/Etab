@@ -4,12 +4,10 @@
 #include "ui/Theme.h"
 
 #include <commctrl.h>
-#include <shlwapi.h>
 #include <windowsx.h>
 
 #include <algorithm>
 #include <array>
-#include <filesystem>
 
 namespace etab {
 namespace {
@@ -24,6 +22,7 @@ constexpr wchar_t kGlyphRecent[] = L"\uE70D";
 constexpr wchar_t kGlyphUp[] = L"\uE74A";
 constexpr wchar_t kGlyphRefresh[] = L"\uE72C";
 constexpr wchar_t kGlyphNewFolder[] = L"\uE8F4";
+constexpr wchar_t kGlyphFolderSizes[] = L"\uE9D2";
 constexpr wchar_t kGlyphStarOutline[] = L"\uE734";
 constexpr wchar_t kGlyphStarSolid[] = L"\uE735";
 constexpr wchar_t kGlyphMore[] = L"\uE712";
@@ -41,6 +40,7 @@ std::wstring EscapeAmpersands(const std::wstring& s) {
 }  // namespace
 
 NavBar::~NavBar() {
+    m_autocomplete.ReleaseMemory();
     if (m_editHwnd && IsWindow(m_editHwnd)) {
         RemoveWindowSubclass(m_editHwnd, &NavBar::EditSubclassProc, kEditSubclassId);
     }
@@ -109,7 +109,48 @@ LRESULT CALLBACK NavBar::EditSubclassProc(
     auto* self = reinterpret_cast<NavBar*>(dwRefData);
 
     switch (msg) {
+    case WM_IME_STARTCOMPOSITION:
+        if (self) {
+            self->m_inImeComposition = true;
+            self->m_hasInlinePreview = false;
+        }
+        break;
+
+    case WM_IME_ENDCOMPOSITION:
+        if (self) {
+            self->m_inImeComposition = false;
+        }
+        break;
+
+    case WM_KEYDOWN:
+        if (self) {
+            const bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+            if (wParam == VK_BACK || wParam == VK_DELETE ||
+                (ctrl && (wParam == 'X' || wParam == 'Z' || wParam == 'V'))) {
+                self->m_suppressInlineAppend = true;
+                self->m_hasInlinePreview = false;
+            } else if (wParam == VK_RIGHT || wParam == VK_END || wParam == VK_LEFT || wParam == VK_HOME) {
+                const bool wasPreview = self->m_hasInlinePreview;
+                self->m_hasInlinePreview = false;
+                LRESULT res = DefSubclassProc(hwnd, msg, wParam, lParam);
+                if (wasPreview) {
+                    self->m_userTypedText = self->ReadEditText();
+                }
+                return res;
+            }
+        }
+        break;
+
+    case WM_CHAR:
+        if (self && wParam >= 0x20 && wParam != 0x7F) {
+            self->m_suppressInlineAppend = false;
+        }
+        break;
+
     case WM_LBUTTONDOWN:
+        if (self) {
+            self->m_hasInlinePreview = false;
+        }
         if (GetFocus() != hwnd) {
             SetFocus(hwnd);
             PostMessageW(hwnd, EM_SETSEL, 0, -1);
@@ -177,7 +218,6 @@ bool NavBar::Create(HWND parentHwnd, UINT dpi, NavBarCallbacks callbacks) {
     }
 
     SetWindowSubclass(m_editHwnd, &NavBar::EditSubclassProc, kEditSubclassId, reinterpret_cast<DWORD_PTR>(this));
-    SHAutoComplete(m_editHwnd, SHACF_FILESYS_DIRS | SHACF_AUTOSUGGEST_FORCE_ON);
 
     m_tooltipHwnd = CreateWindowExW(
         WS_EX_TOPMOST,
@@ -243,6 +283,9 @@ void NavBar::SetBounds(int x, int y, int width, int height) {
     }
     SetWindowPos(m_hwnd, nullptr, x, y, std::max(1, width), std::max(1, height), SWP_NOZORDER | SWP_NOACTIVATE);
     LayoutControls();
+    if (m_autocomplete.IsOpen()) {
+        RepositionAutocomplete();
+    }
     InvalidateRect(m_hwnd, nullptr, FALSE);
 }
 
@@ -250,6 +293,9 @@ void NavBar::SetDpi(UINT dpi) {
     m_dpi = dpi ? dpi : 96;
     RebuildFont();
     LayoutControls();
+    if (m_autocomplete.IsOpen()) {
+        RepositionAutocomplete();
+    }
     if (m_hwnd) {
         InvalidateRect(m_hwnd, nullptr, FALSE);
     }
@@ -307,9 +353,15 @@ void NavBar::LayoutControls() {
         std::max<int>(curX, static_cast<int>(m_buttonRects[static_cast<size_t>(ButtonId::Menu)].left) - rightGap),
         btnTop + btnSize};
 
+    m_buttonRects[static_cast<size_t>(ButtonId::FolderSizes)] = RECT{
+        std::max<int>(curX, static_cast<int>(m_buttonRects[static_cast<size_t>(ButtonId::SplitView)].left) - rightGap - rightBtnSize),
+        btnTop,
+        std::max<int>(curX, static_cast<int>(m_buttonRects[static_cast<size_t>(ButtonId::SplitView)].left) - rightGap),
+        btnTop + btnSize};
+
     const int boxRight = std::max<int>(
         curX + Scale(48),
-        static_cast<int>(m_buttonRects[static_cast<size_t>(ButtonId::SplitView)].left) - Scale(4));
+        static_cast<int>(m_buttonRects[static_cast<size_t>(ButtonId::FolderSizes)].left) - Scale(4));
     m_addressBoxRect = RECT{curX, btnTop, boxRight, btnTop + btnSize};
 
     const int starSize = Scale(24);
@@ -348,7 +400,8 @@ void NavBar::RebuildBreadcrumbs() {
         return;
     }
 
-    if (m_currentPath.rfind(L"::", 0) == 0 || m_currentPath.rfind(L"shell:", 0) == 0) {
+    if (m_currentPath.rfind(L"::", 0) == 0 ||
+        (m_currentPath.size() >= 6 && _wcsnicmp(m_currentPath.c_str(), L"shell:", 6) == 0)) {
         const std::wstring label = m_displayTitle.empty() ? m_currentPath : m_displayTitle;
         m_segments.push_back({label, m_currentPath, {}});
         LayoutBreadcrumbs();
@@ -489,7 +542,11 @@ void NavBar::LayoutBreadcrumbs() {
     }
 
     for (size_t i = firstVis; i < m_segments.size(); ++i) {
-        const int w = std::min<int>(widths[i], std::max<int>(Scale(24), rightEdge - curX));
+        const int avail = std::max(0, rightEdge - curX);
+        if (avail <= 0) {
+            break;
+        }
+        const int w = std::min<int>(widths[i], avail);
         m_segments[i].rect = RECT{curX, top, curX + w, bottom};
         curX += w;
         if (curX + sepW < rightEdge &&
@@ -503,11 +560,14 @@ void NavBar::LayoutBreadcrumbs() {
 void NavBar::SetPath(std::wstring_view path, std::wstring_view displayTitle) {
     m_currentPath.assign(path);
     m_displayTitle.assign(displayTitle);
+    m_hoverSegment = -1;
+    m_hoverSep = -1;
+    m_hoverOverflowSeg = false;
     RebuildBreadcrumbs();
 
     if (m_editHwnd && IsWindow(m_editHwnd)) {
         if (!m_editMode || GetFocus() != m_editHwnd) {
-            SetWindowTextW(m_editHwnd, m_currentPath.c_str());
+            SetEditTextProgrammatic(m_currentPath, 0, 0);
         }
     }
     if (m_hwnd && IsWindow(m_hwnd)) {
@@ -529,6 +589,15 @@ void NavBar::SetSplitViewActive(bool active) {
         m_splitViewActive = active;
         if (m_hwnd && IsWindow(m_hwnd)) {
             InvalidateRect(m_hwnd, &m_buttonRects[static_cast<size_t>(ButtonId::SplitView)], FALSE);
+        }
+    }
+}
+
+void NavBar::SetFolderSizesActive(bool active) {
+    if (m_folderSizesActive != active) {
+        m_folderSizesActive = active;
+        if (m_hwnd && IsWindow(m_hwnd)) {
+            InvalidateRect(m_hwnd, &m_buttonRects[static_cast<size_t>(ButtonId::FolderSizes)], FALSE);
         }
     }
 }
@@ -589,6 +658,9 @@ void NavBar::UpdateTooltip(int hoverBtn) {
         case ButtonId::NewFolder:
             tip = Tr(L"新建文件夹 (Ctrl+Shift+N)", L"New Folder (Ctrl+Shift+N)");
             break;
+        case ButtonId::FolderSizes:
+            tip = Tr(L"计算当前标签子目录大小 (Alt+Shift+Z)", L"Calculate Subfolder Sizes (Alt+Shift+Z)");
+            break;
         case ButtonId::SplitView:
             tip = Tr(L"双栏分屏视图 (F3)", L"Toggle Split View (F3)");
             break;
@@ -608,6 +680,7 @@ void NavBar::UpdateTooltip(int hoverBtn) {
     }
     m_lastTooltipText = std::move(tip);
 
+    SendMessageW(m_tooltipHwnd, TTM_POP, 0, 0);
     TOOLINFOW ti{};
     ti.cbSize = sizeof(ti);
     ti.hwnd = m_hwnd;
@@ -621,23 +694,32 @@ void NavBar::EnterEditMode() {
         return;
     }
     m_editMode = true;
-    SetWindowTextW(m_editHwnd, m_currentPath.c_str());
+    m_hasInlinePreview = false;
+    m_suppressInlineAppend = false;
+    m_inImeComposition = false;
+    m_userTypedText = m_currentPath;
+    m_autocomplete.Hide();
+    SetEditTextProgrammatic(m_currentPath, 0, -1);
     ShowWindow(m_editHwnd, SW_SHOW);
     SetFocus(m_editHwnd);
-    SendMessageW(m_editHwnd, EM_SETSEL, 0, -1);
     if (m_hwnd && IsWindow(m_hwnd)) {
         InvalidateRect(m_hwnd, nullptr, FALSE);
     }
 }
 
 void NavBar::ExitEditMode(bool restoreText) {
+    m_autocomplete.ReleaseMemory();
+    m_hasInlinePreview = false;
+    m_suppressInlineAppend = false;
+    m_inImeComposition = false;
+    m_userTypedText.clear();
     if (!m_editMode) {
         return;
     }
     m_editMode = false;
     if (m_editHwnd && IsWindow(m_editHwnd)) {
         if (restoreText) {
-            SetWindowTextW(m_editHwnd, m_currentPath.c_str());
+            SetEditTextProgrammatic(m_currentPath, 0, 0);
         }
         ShowWindow(m_editHwnd, SW_HIDE);
     }
@@ -707,19 +789,41 @@ void NavBar::ShowSubfoldersMenu(size_t sepIndex) {
             entries.push_back({p, p});
         }
     } else {
-        std::error_code ec;
-        for (const auto& it : std::filesystem::directory_iterator(
-                 parentPath, std::filesystem::directory_options::skip_permission_denied, ec)) {
-            if (entries.size() >= 120) {
-                break;
-            }
-            std::error_code isDirEc;
-            if (!it.is_directory(isDirEc)) {
-                continue;
-            }
-            const std::wstring name = it.path().filename().wstring();
-            if (name.empty()) continue;
-            entries.push_back({name, it.path().wstring()});
+        std::wstring pattern = parentPath;
+        if (!pattern.empty() && pattern.back() != L'\\' && pattern.back() != L'/') {
+            pattern.push_back(L'\\');
+        }
+        pattern.push_back(L'*');
+
+        std::wstring baseDir = parentPath;
+        if (!baseDir.empty() && baseDir.back() != L'\\' && baseDir.back() != L'/') {
+            baseDir.push_back(L'\\');
+        }
+
+        WIN32_FIND_DATAW ffd{};
+        HANDLE hFind = FindFirstFileExW(
+            pattern.c_str(),
+            FindExInfoBasic,
+            &ffd,
+            FindExSearchLimitToDirectories,
+            nullptr,
+            FIND_FIRST_EX_LARGE_FETCH);
+        if (hFind != INVALID_HANDLE_VALUE) {
+            do {
+                if ((ffd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+                    continue;
+                }
+                if (wcscmp(ffd.cFileName, L".") == 0 || wcscmp(ffd.cFileName, L"..") == 0) {
+                    continue;
+                }
+                std::wstring name(ffd.cFileName);
+                std::wstring full = baseDir + name;
+                entries.push_back({std::move(name), std::move(full)});
+                if (entries.size() >= 120) {
+                    break;
+                }
+            } while (FindNextFileW(hFind, &ffd));
+            FindClose(hFind);
         }
     }
 
@@ -776,21 +880,216 @@ std::wstring NavBar::ReadEditText() const {
     return text;
 }
 
+void NavBar::SetEditTextProgrammatic(std::wstring_view text, int selStart, int selEnd) {
+    if (!m_editHwnd || !IsWindow(m_editHwnd)) {
+        return;
+    }
+    m_updatingEditText = true;
+    std::wstring buf(text);
+    SetWindowTextW(m_editHwnd, buf.c_str());
+    SendMessageW(m_editHwnd, EM_SETSEL, static_cast<WPARAM>(selStart), static_cast<LPARAM>(selEnd));
+    m_updatingEditText = false;
+}
+
+RECT NavBar::AddressBoxScreenRect() const noexcept {
+    RECT rc = m_addressBoxRect;
+    if (m_hwnd && IsWindow(m_hwnd)) {
+        MapWindowPoints(m_hwnd, nullptr, reinterpret_cast<LPPOINT>(&rc), 2);
+    }
+    return rc;
+}
+
+void NavBar::DismissAutocomplete() {
+    m_autocomplete.Hide();
+    m_hasInlinePreview = false;
+}
+
+void NavBar::RepositionAutocomplete() {
+    if (m_autocomplete.IsOpen()) {
+        m_autocomplete.Reposition(AddressBoxScreenRect(), m_dpi);
+    }
+}
+
+void NavBar::UpdateAutocompleteFromEdit(bool allowInlinePreview) {
+    if (!m_editMode || !m_editHwnd || !IsWindow(m_editHwnd)) {
+        DismissAutocomplete();
+        return;
+    }
+
+    const std::wstring rawText = ReadEditText();
+    DWORD selStart = 0;
+    DWORD selEnd = 0;
+    SendMessageW(m_editHwnd, EM_GETSEL, reinterpret_cast<WPARAM>(&selStart), reinterpret_cast<LPARAM>(&selEnd));
+
+    m_userTypedText = rawText;
+
+    std::vector<AddressSuggestion> items = m_autocomplete.QuerySuggestions(rawText);
+    if (items.empty()) {
+        m_autocomplete.Hide();
+        m_hasInlinePreview = false;
+        return;
+    }
+
+    const bool caretAtEnd = (selStart == rawText.size() && selEnd == rawText.size());
+    const bool endsWithSlash = !rawText.empty() && (rawText.back() == L'\\' || rawText.back() == L'/');
+    const bool canInline = allowInlinePreview &&
+                           !m_suppressInlineAppend &&
+                           !m_inImeComposition &&
+                           caretAtEnd &&
+                           !endsWithSlash &&
+                           items[0].isPrefixMatch &&
+                           items[0].displayText.size() > rawText.size();
+
+    int selectedIdx = -1;
+    if (canInline) {
+        SetEditTextProgrammatic(
+            items[0].displayText,
+            static_cast<int>(rawText.size()),
+            static_cast<int>(items[0].displayText.size()));
+        m_hasInlinePreview = true;
+        selectedIdx = 0;
+    } else {
+        m_hasInlinePreview = false;
+    }
+
+    m_autocomplete.Show(
+        m_hwnd,
+        AddressBoxScreenRect(),
+        m_dpi,
+        std::move(items),
+        selectedIdx,
+        [this](const AddressSuggestion& suggestion) { CommitAutocompleteSuggestion(suggestion); });
+}
+
+void NavBar::CommitAutocompleteSuggestion(const AddressSuggestion& suggestion) {
+    m_autocomplete.Hide();
+    m_autocomplete.ClearCache();
+    m_hasInlinePreview = false;
+    ExitEditMode(false);
+    if (m_callbacks.onNavigatePath && !suggestion.navigatePath.empty()) {
+        m_callbacks.onNavigatePath(suggestion.navigatePath);
+    }
+}
+
+void NavBar::ApplyAutocompleteSelectionToEdit(int idx) {
+    const auto& items = m_autocomplete.Items();
+    m_autocomplete.SetSelectedIndex(idx);
+    m_hasInlinePreview = false;
+    const std::wstring& targetText =
+        (idx >= 0 && static_cast<size_t>(idx) < items.size())
+            ? items[static_cast<size_t>(idx)].displayText
+            : m_userTypedText;
+    const int len = static_cast<int>(targetText.size());
+    SetEditTextProgrammatic(targetText, len, len);
+}
+
+void NavBar::SimulateEditInputForTest(std::wstring_view text, bool suppressInline) {
+    if (!m_editMode) {
+        EnterEditMode();
+    }
+    m_suppressInlineAppend = suppressInline;
+    m_hasInlinePreview = false;
+    m_inImeComposition = false;
+    const int len = static_cast<int>(text.size());
+    SetEditTextProgrammatic(text, len, len);
+    UpdateAutocompleteFromEdit(!suppressInline);
+}
+
 bool NavBar::HandleEditKey(const MSG& msg) {
-    if (msg.message != WM_KEYDOWN) {
+    if (msg.message != WM_KEYDOWN || m_inImeComposition) {
         return false;
     }
 
-    if (msg.wParam == VK_RETURN) {
-        const std::wstring text = ReadEditText();
+    const bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+    const bool alt = (GetKeyState(VK_MENU) & 0x8000) != 0;
+
+    if (msg.wParam == VK_RETURN && !ctrl && !alt) {
+        std::wstring targetText;
+        if (m_autocomplete.IsOpen()) {
+            const int sel = m_autocomplete.SelectedIndex();
+            const auto& items = m_autocomplete.Items();
+            if (sel >= 0 && static_cast<size_t>(sel) < items.size()) {
+                targetText = items[static_cast<size_t>(sel)].navigatePath;
+            }
+        }
+        if (targetText.empty()) {
+            targetText = ReadEditText();
+        }
+        DismissAutocomplete();
+        m_autocomplete.ClearCache();
         ExitEditMode(false);
-        if (m_callbacks.onNavigatePath && !text.empty()) {
-            m_callbacks.onNavigatePath(text);
+        if (m_callbacks.onNavigatePath && !targetText.empty()) {
+            m_callbacks.onNavigatePath(targetText);
         }
         return true;
     }
 
-    if (msg.wParam == VK_ESCAPE) {
+    if (msg.wParam == VK_TAB && !ctrl && !alt) {
+        if (!m_autocomplete.IsOpen()) {
+            UpdateAutocompleteFromEdit(false);
+        }
+        const auto& items = m_autocomplete.Items();
+        if (m_autocomplete.IsOpen() && !items.empty()) {
+            const int n = static_cast<int>(items.size());
+            const int sel = m_autocomplete.SelectedIndex();
+            if (GetKeyState(VK_SHIFT) & 0x8000) {
+                const int newIdx = (sel < 0) ? (n - 1) : (sel > 0 ? sel - 1 : -1);
+                ApplyAutocompleteSelectionToEdit(newIdx);
+            } else {
+                const size_t idx = (sel >= 0 && sel < n) ? static_cast<size_t>(sel) : 0;
+                std::wstring accepted = items[idx].displayText;
+                if (!accepted.empty() && accepted.back() != L'\\' && accepted.back() != L'/') {
+                    accepted.push_back(AddressAutocompletePopup::PreferredSlashForText(accepted));
+                }
+                const int len = static_cast<int>(accepted.size());
+                SetEditTextProgrammatic(accepted, len, len);
+                m_hasInlinePreview = false;
+                m_suppressInlineAppend = true;
+                m_userTypedText = accepted;
+                UpdateAutocompleteFromEdit(false);
+            }
+        }
+        return true;
+    }
+
+    if ((msg.wParam == VK_DOWN || msg.wParam == VK_UP) && !ctrl && !alt) {
+        const bool isDown = (msg.wParam == VK_DOWN);
+        if (!m_autocomplete.IsOpen()) {
+            if (!isDown) {
+                return false;
+            }
+            UpdateAutocompleteFromEdit(false);
+            if (m_autocomplete.IsOpen() && !m_autocomplete.Items().empty()) {
+                ApplyAutocompleteSelectionToEdit(0);
+            }
+            return true;
+        }
+        const auto& items = m_autocomplete.Items();
+        const int n = static_cast<int>(items.size());
+        if (n > 0) {
+            const int sel = m_autocomplete.SelectedIndex();
+            int newIdx = -1;
+            if (isDown) {
+                newIdx = (sel < 0) ? 0 : ((sel + 1 < n) ? (sel + 1) : -1);
+            } else {
+                newIdx = (sel < 0) ? (n - 1) : ((sel > 0) ? (sel - 1) : -1);
+            }
+            ApplyAutocompleteSelectionToEdit(newIdx);
+        }
+        return true;
+    }
+
+    if (msg.wParam == VK_ESCAPE && !ctrl && !alt) {
+        if (m_autocomplete.IsOpen()) {
+            const bool hadInline = m_hasInlinePreview;
+            m_autocomplete.Hide();
+            m_hasInlinePreview = false;
+            if (hadInline) {
+                const int len = static_cast<int>(m_userTypedText.size());
+                SetEditTextProgrammatic(m_userTypedText, len, len);
+            }
+            return true;
+        }
         ExitEditMode(true);
         if (m_callbacks.onEscapeAddressBar) {
             m_callbacks.onEscapeAddressBar();
@@ -799,6 +1098,7 @@ bool NavBar::HandleEditKey(const MSG& msg) {
     }
 
     if (msg.wParam == 'A' && (GetKeyState(VK_CONTROL) & 0x8000)) {
+        m_hasInlinePreview = false;
         if (m_editHwnd) {
             SendMessageW(m_editHwnd, EM_SETSEL, 0, -1);
         }
@@ -959,6 +1259,23 @@ void NavBar::Paint(HDC hdc) {
         &starRc,
         DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 
+    // Folder Sizes button (per-tab recursive subfolder size calculator)
+    {
+        const RECT& fsRc = m_buttonRects[static_cast<size_t>(ButtonId::FolderSizes)];
+        const bool hov = (m_hoverButton == static_cast<int>(ButtonId::FolderSizes));
+        if (m_folderSizesActive) {
+            FillSolidRect(memDc, fsRc, pal.accentFill);
+        } else if (hov) {
+            FillSolidRect(memDc, fsRc, pal.btnHoverBg);
+        }
+        if (mainIconFont) {
+            SelectObject(memDc, mainIconFont);
+        }
+        SetTextColor(memDc, m_folderSizesActive ? pal.accent : kEnabledIconColor);
+        RECT icRc = fsRc;
+        DrawTextW(memDc, kGlyphFolderSizes, 1, &icRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    }
+
     // Split View button (custom crisp 2-pane vector icon)
     {
         const RECT& splitRc = m_buttonRects[static_cast<size_t>(ButtonId::SplitView)];
@@ -994,7 +1311,17 @@ LRESULT NavBar::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
         return 1;
 
     case WM_DESTROY:
+        m_autocomplete.ReleaseMemory();
         m_backBuffer.Reset();
+        return 0;
+
+    case WM_COMMAND:
+        if (HIWORD(wParam) == EN_CHANGE &&
+            reinterpret_cast<HWND>(lParam) == m_editHwnd &&
+            m_editMode &&
+            !m_updatingEditText) {
+            UpdateAutocompleteFromEdit(true);
+        }
         return 0;
 
     case WM_CTLCOLOREDIT: {
@@ -1131,14 +1458,20 @@ LRESULT NavBar::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                 ExitEditMode(false);
                 if (m_callbacks.onNewFolder) m_callbacks.onNewFolder();
                 return 0;
+            case ButtonId::FolderSizes:
+                ExitEditMode(false);
+                if (m_callbacks.onToggleFolderSizes) m_callbacks.onToggleFolderSizes();
+                return 0;
             case ButtonId::SplitView:
                 ExitEditMode(false);
                 if (m_callbacks.onToggleSplitView) m_callbacks.onToggleSplitView();
                 return 0;
             case ButtonId::Star:
+                DismissAutocomplete();
                 if (m_callbacks.onToggleBookmark) m_callbacks.onToggleBookmark();
                 return 0;
             case ButtonId::Menu:
+                DismissAutocomplete();
                 if (m_callbacks.onOpenMenu) {
                     const RECT& mr = m_buttonRects[static_cast<size_t>(ButtonId::Menu)];
                     POINT screenPt{mr.right, mr.bottom + 2};
@@ -1171,6 +1504,35 @@ LRESULT NavBar::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             }
             EnterEditMode();
             return 0;
+        }
+        return 0;
+    }
+
+    case WM_MBUTTONDOWN: {
+        POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+        const int hitBtn = HitTestButton(pt);
+        if (hitBtn >= 0) {
+            const auto btnId = static_cast<ButtonId>(hitBtn);
+            if (!IsButtonEnabled(btnId)) {
+                return 0;
+            }
+            if (btnId == ButtonId::Back && m_callbacks.onBackBackground) {
+                m_callbacks.onBackBackground();
+            } else if (btnId == ButtonId::Forward && m_callbacks.onForwardBackground) {
+                m_callbacks.onForwardBackground();
+            } else if (btnId == ButtonId::Up && m_callbacks.onUpBackground) {
+                m_callbacks.onUpBackground();
+            }
+            return 0;
+        }
+        if (!m_editMode && PtInRect(&m_addressBoxRect, pt)) {
+            const int segIdx = HitTestSegment(pt);
+            if (segIdx >= 0 && static_cast<size_t>(segIdx) < m_segments.size()) {
+                const std::wstring target = m_segments[static_cast<size_t>(segIdx)].targetPath;
+                if (!target.empty() && m_callbacks.onOpenPathBackground) {
+                    m_callbacks.onOpenPathBackground(target);
+                }
+            }
         }
         return 0;
     }

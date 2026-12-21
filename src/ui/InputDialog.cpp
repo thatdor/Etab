@@ -26,6 +26,7 @@ struct DialogState {
 
     UINT dpi = 96;
     wil::unique_hfont font;
+    HWND owner = nullptr;
     HWND hwnd = nullptr;
     HWND edit1 = nullptr;
     HWND edit2 = nullptr;
@@ -73,12 +74,18 @@ LRESULT CALLBACK InputDlgWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
             }
             st->accepted = true;
             st->done = true;
+            if (st->owner && IsWindow(st->owner)) {
+                EnableWindow(st->owner, TRUE);
+            }
             DestroyWindow(hwnd);
             return 0;
         }
         if (id == kIdCancel || id == IDCANCEL) {
             st->accepted = false;
             st->done = true;
+            if (st->owner && IsWindow(st->owner)) {
+                EnableWindow(st->owner, TRUE);
+            }
             DestroyWindow(hwnd);
             return 0;
         }
@@ -88,6 +95,9 @@ LRESULT CALLBACK InputDlgWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
     case WM_CLOSE:
         st->accepted = false;
         st->done = true;
+        if (st->owner && IsWindow(st->owner)) {
+            EnableWindow(st->owner, TRUE);
+        }
         DestroyWindow(hwnd);
         return 0;
 
@@ -121,7 +131,8 @@ bool RunDialog(HWND owner, std::wstring_view caption, DialogState& st) {
     const HINSTANCE hInst = GetModuleHandleW(nullptr);
     EnsureDialogClassRegistered(hInst);
 
-    st.dpi = (owner && IsWindow(owner)) ? GetDpiForWindow(owner) : 96;
+    st.owner = (owner && IsWindow(owner)) ? owner : nullptr;
+    st.dpi = st.owner ? GetDpiForWindow(st.owner) : 96;
     if (st.dpi == 0) {
         st.dpi = 96;
     }
@@ -151,6 +162,14 @@ bool RunDialog(HWND owner, std::wstring_view caption, DialogState& st) {
         GetWindowRect(owner, &ownerRc);
         x = ownerRc.left + ((ownerRc.right - ownerRc.left) - winW) / 2;
         y = ownerRc.top + ((ownerRc.bottom - ownerRc.top) - winH) / 2;
+
+        HMONITOR mon = MonitorFromWindow(owner, MONITOR_DEFAULTTONEAREST);
+        MONITORINFO mi{sizeof(mi)};
+        if (GetMonitorInfoW(mon, &mi)) {
+            const RECT& wa = mi.rcWork;
+            x = std::clamp<int>(x, wa.left, std::max<int>(wa.left, wa.right - winW));
+            y = std::clamp<int>(y, wa.top, std::max<int>(wa.top, wa.bottom - winH));
+        }
     }
 
     HWND dlg = CreateWindowExW(
@@ -272,13 +291,16 @@ bool RunDialog(HWND owner, std::wstring_view caption, DialogState& st) {
     }
 
     MSG msg{};
-    while (!st.done && GetMessageW(&msg, nullptr, 0, 0) > 0) {
+    BOOL gm = 0;
+    while (!st.done && (gm = GetMessageW(&msg, nullptr, 0, 0)) > 0) {
         if (msg.message == WM_KEYDOWN) {
+            const HWND focus = GetFocus();
             if (msg.wParam == VK_RETURN) {
-                SendMessageW(dlg, WM_COMMAND, MAKEWPARAM(kIdOk, 0), 0);
-                continue;
-            }
-            if (msg.wParam == VK_ESCAPE) {
+                if (GetDlgCtrlID(focus) != kIdCancel) {
+                    SendMessageW(dlg, WM_COMMAND, MAKEWPARAM(kIdOk, 0), 0);
+                    continue;
+                }
+            } else if (msg.wParam == VK_ESCAPE) {
                 SendMessageW(dlg, WM_COMMAND, MAKEWPARAM(kIdCancel, 0), 0);
                 continue;
             }
@@ -289,9 +311,18 @@ bool RunDialog(HWND owner, std::wstring_view caption, DialogState& st) {
         }
     }
 
+    if (gm == 0) {
+        PostQuitMessage(static_cast<int>(msg.wParam));
+    }
+
     if (owner && IsWindow(owner)) {
         EnableWindow(owner, TRUE);
-        SetActiveWindow(owner);
+        if (gm != 0) {
+            SetActiveWindow(owner);
+        }
+    }
+    if (st.hwnd && IsWindow(st.hwnd)) {
+        DestroyWindow(st.hwnd);
     }
 
     return st.accepted;
@@ -321,9 +352,9 @@ std::optional<std::pair<std::wstring, std::wstring>> ShowBookmarkEditDialog(
     std::wstring_view initialPath) {
     DialogState st;
     st.twoFields = true;
-    st.label1 = L"名称：";
+    st.label1 = Tr(L"名称：", L"Name:");
     st.value1.assign(initialTitle);
-    st.label2 = L"路径：";
+    st.label2 = Tr(L"路径：", L"Path:");
     st.value2.assign(initialPath);
     if (!RunDialog(owner, caption, st)) {
         return std::nullopt;

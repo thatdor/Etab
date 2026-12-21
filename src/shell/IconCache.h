@@ -42,6 +42,7 @@ public:
 private:
     struct CacheEntry {
         HICON icon = nullptr;
+        bool useDefault = false;
         std::list<std::wstring>::iterator lruIt;
     };
 

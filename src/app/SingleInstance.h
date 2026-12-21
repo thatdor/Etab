@@ -2,7 +2,9 @@
 
 #include <windows.h>
 
+#include <functional>
 #include <string>
+#include <vector>
 
 namespace etab {
 
@@ -10,6 +12,7 @@ struct LaunchArguments {
     bool newInstance = false;
     bool selectMode = false;
     std::wstring path;
+    std::vector<std::wstring> paths;
 };
 
 LaunchArguments ParseLaunchArguments(PCWSTR cmdLine);

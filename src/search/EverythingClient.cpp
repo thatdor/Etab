@@ -5,7 +5,7 @@
 #include <algorithm>
 #include <cwctype>
 #include <cstring>
-#include <filesystem>
+#include <deque>
 #include <vector>
 
 namespace etab {
@@ -145,7 +145,10 @@ bool QueryEverything(const std::wstring& query,
         while (cleanScope.size() > 3 && cleanScope.back() == L'\\') {
             cleanScope.pop_back();
         }
-        fullQuery = L"\"" + cleanScope + L"\\\" " + query;
+        if (!cleanScope.empty() && cleanScope.back() != L'\\') {
+            cleanScope.push_back(L'\\');
+        }
+        fullQuery = L"\"" + cleanScope + L"\" " + query;
     } else {
         fullQuery = query;
     }
@@ -204,7 +207,7 @@ bool QueryEverything(const std::wstring& query,
     const ULONGLONG deadline = GetTickCount64() + timeoutMs;
     MSG msg{};
     while (!state.received) {
-        while (PeekMessageW(&msg, replyHwnd, 0, 0, PM_REMOVE)) {
+        while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
@@ -231,61 +234,121 @@ std::vector<DeepSearchResult> RecursiveLocalSearch(const std::wstring& rootDir,
         DeepSearchResult item;
         int score = 0;
     };
+    struct DirNode {
+        std::wstring dirPath;
+        int depth = 0;
+    };
     std::vector<ScoredResult> scored;
     if (rootDir.empty()) {
         return {};
     }
 
+    std::wstring cleanRoot = rootDir;
+    while (cleanRoot.size() > 3 && (cleanRoot.back() == L'\\' || cleanRoot.back() == L'/')) {
+        cleanRoot.pop_back();
+    }
+
     const std::wstring queryLower = ToLowerStr(query);
-    std::error_code ec;
-    std::filesystem::recursive_directory_iterator it(
-        rootDir,
-        std::filesystem::directory_options::skip_permission_denied,
-        ec);
-    std::filesystem::recursive_directory_iterator end;
+    const PinyinText kEmptyPinyin{};
+    std::deque<DirNode> queue;
+    queue.push_back(DirNode{std::move(cleanRoot), 0});
 
     size_t visited = 0;
     constexpr size_t kMaxVisited = 25000;
+    const size_t maxCandidates = maxResults * 4;
 
-    for (; it != end; it.increment(ec)) {
-        if (ec) {
-            ec.clear();
-            continue;
-        }
-        if (cancelFlag.load(std::memory_order_acquire) || visited >= kMaxVisited) {
+    while (!queue.empty() && visited < kMaxVisited && scored.size() < maxCandidates) {
+        if (cancelFlag.load(std::memory_order_acquire)) {
             break;
         }
-        if (it.depth() > maxDepth) {
-            it.disable_recursion_pending();
+        DirNode cur = std::move(queue.front());
+        queue.pop_front();
+
+        std::wstring pattern = cur.dirPath;
+        if (!pattern.empty() && pattern.back() != L'\\' && pattern.back() != L'/') {
+            pattern.push_back(L'\\');
+        }
+        pattern.push_back(L'*');
+
+        WIN32_FIND_DATAW ffd{};
+        HANDLE hFind = FindFirstFileExW(
+            pattern.c_str(),
+            FindExInfoBasic,
+            &ffd,
+            FindExSearchNameMatch,
+            nullptr,
+            FIND_FIRST_EX_LARGE_FETCH);
+        if (hFind == INVALID_HANDLE_VALUE) {
             continue;
         }
 
-        const auto& entry = *it;
-        std::error_code symEc;
-        if (entry.is_symlink(symEc)) {
-            it.disable_recursion_pending();
-        }
-        ++visited;
-
-        const std::wstring name = entry.path().filename().wstring();
-        if (name.empty()) continue;
-
-        std::error_code dirEc;
-        const bool isDir = entry.is_directory(dirEc);
-        const std::wstring nameLower = ToLowerStr(name);
-        const PinyinText py = BuildPinyinText(name);
-        const FuzzyMatchResult m = MatchWithHighlights(queryLower, nameLower, py, isDir);
-        if (m.score > 0) {
-            DeepSearchResult r;
-            r.name = name;
-            r.parentDir = entry.path().parent_path().wstring();
-            r.fullPath = entry.path().wstring();
-            r.isFolder = isDir;
-            scored.push_back(ScoredResult{std::move(r), m.score});
-            if (scored.size() >= maxResults * 4) {
+        do {
+            if (cancelFlag.load(std::memory_order_acquire) || visited >= kMaxVisited) {
                 break;
             }
-        }
+            const wchar_t* cName = ffd.cFileName;
+            if (cName[0] == L'.' && (cName[1] == L'\0' || (cName[1] == L'.' && cName[2] == L'\0'))) {
+                continue;
+            }
+            ++visited;
+
+            const bool isDir = (ffd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+            const bool isReparse = (ffd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+
+            std::wstring_view nameView(cName);
+            bool hasNonAscii = false;
+            for (wchar_t ch : nameView) {
+                if (ch >= 0x80) {
+                    hasNonAscii = true;
+                    break;
+                }
+            }
+
+            std::wstring nameLower;
+            nameLower.reserve(nameView.size());
+            for (wchar_t ch : nameView) {
+                nameLower.push_back(
+                    (ch >= L'A' && ch <= L'Z') ? static_cast<wchar_t>(ch + (L'a' - L'A'))
+                                               : static_cast<wchar_t>(std::towlower(ch)));
+            }
+
+            FuzzyMatchResult m;
+            if (hasNonAscii) {
+                const PinyinText py = BuildPinyinText(nameView);
+                m = MatchWithHighlights(queryLower, nameLower, py, isDir);
+            } else {
+                m = MatchWithHighlights(queryLower, nameLower, kEmptyPinyin, isDir);
+            }
+
+            std::wstring fullPath;
+            const bool needSubdirPush = isDir && !isReparse && cur.depth < maxDepth;
+            if (m.score > 0 || needSubdirPush) {
+                fullPath.reserve(cur.dirPath.size() + 1 + nameView.size());
+                fullPath.append(cur.dirPath);
+                if (!fullPath.empty() && fullPath.back() != L'\\' && fullPath.back() != L'/') {
+                    fullPath.push_back(L'\\');
+                }
+                fullPath.append(nameView);
+            }
+
+            if (m.score > 0) {
+                DeepSearchResult r;
+                r.name.assign(nameView);
+                r.parentDir = cur.dirPath;
+                r.fullPath = needSubdirPush ? fullPath : std::move(fullPath);
+                r.isFolder = isDir;
+                scored.push_back(ScoredResult{std::move(r), m.score});
+                if (scored.size() >= maxCandidates) {
+                    break;
+                }
+            }
+
+            if (needSubdirPush) {
+                queue.push_back(DirNode{std::move(fullPath), cur.depth + 1});
+            }
+        } while (FindNextFileW(hFind, &ffd));
+
+        FindClose(hFind);
     }
 
     std::stable_sort(scored.begin(), scored.end(), [](const ScoredResult& a, const ScoredResult& b) {

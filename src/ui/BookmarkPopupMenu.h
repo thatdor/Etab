@@ -85,6 +85,9 @@ private:
     int m_width = 200;
     int m_height = 40;
     int m_rowHeight = 28;
+    int m_scrollOffset = 0;
+    int m_maxVisibleRows = 16;
+    int m_wheelRemainder = 0;
     int m_hoverIndex = -1;
     int m_openChildIndex = -1;
     bool m_trackingMouse = false;
@@ -129,14 +132,17 @@ public:
 
     bool IsOpen() const noexcept { return !m_menus.empty(); }
     size_t OpenDepth() const noexcept { return m_menus.size(); }
+    HWND MenuHwndAt(size_t depth) const noexcept {
+        return (depth < m_menus.size() && m_menus[depth]) ? m_menus[depth]->Hwnd() : nullptr;
+    }
     bool IsMenuHwnd(HWND hwnd) const noexcept;
     bool IsPointInAnyMenu(POINT screenPt) const noexcept;
 
-    bool UpdateDragOver(const std::string& dragNodeId, POINT screenPt);
-    bool CommitDragDrop(const std::string& dragNodeId, POINT screenPt);
+    bool UpdateDragOver(std::string dragNodeId, POINT screenPt);
+    bool CommitDragDrop(std::string dragNodeId, POINT screenPt);
     void ClearAllDragFeedback();
-    void HandleDragMove(const std::string& dragNodeId, POINT screenPt);
-    void HandleDragDrop(const std::string& dragNodeId, POINT screenPt);
+    void HandleDragMove(std::string dragNodeId, POINT screenPt);
+    void HandleDragDrop(std::string dragNodeId, POINT screenPt);
     void RefreshFromModel(const BookmarkModel* model);
 
     void NotifyIconsUpdated();
@@ -152,6 +158,7 @@ private:
     UINT m_dpi = 96;
     IconCache* m_iconCache = nullptr;
     bool m_closeOnMiddleClick = false;
+    BookmarkPopupMenu* m_dragSourceMenu = nullptr;
     BookmarkPopupCallbacks m_callbacks;
     std::vector<std::unique_ptr<BookmarkPopupMenu>> m_menus;
 };

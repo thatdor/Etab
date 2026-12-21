@@ -2,9 +2,72 @@
 
 #include <shellapi.h>
 
+#include <cwctype>
 #include <vector>
 
 namespace etab {
+namespace {
+
+bool StartsWithInsensitive(std::wstring_view text, std::wstring_view prefix) noexcept {
+    if (text.size() < prefix.size()) {
+        return false;
+    }
+    for (size_t i = 0; i < prefix.size(); ++i) {
+        if (std::towlower(text[i]) != std::towlower(prefix[i])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+void NormalizeFileSystemSlashes(std::wstring& path) {
+    if (path.empty()) {
+        return;
+    }
+    if (path.rfind(L"::", 0) == 0 ||
+        StartsWithInsensitive(path, L"shell:") ||
+        path.find(L"://") != std::wstring::npos) {
+        return;
+    }
+
+    for (wchar_t& ch : path) {
+        if (ch == L'/') {
+            ch = L'\\';
+        }
+    }
+
+    const bool isUnc = path.size() >= 2 && path[0] == L'\\' && path[1] == L'\\';
+    std::wstring collapsed;
+    collapsed.reserve(path.size() + 1);
+    size_t i = 0;
+    if (isUnc) {
+        collapsed.append(L"\\\\");
+        i = 2;
+        while (i < path.size() && path[i] == L'\\') {
+            ++i;
+        }
+    }
+    bool prevSlash = isUnc;
+    for (; i < path.size(); ++i) {
+        const wchar_t ch = path[i];
+        if (ch == L'\\') {
+            if (!prevSlash) {
+                collapsed.push_back(L'\\');
+                prevSlash = true;
+            }
+        } else {
+            collapsed.push_back(ch);
+            prevSlash = false;
+        }
+    }
+    path = std::move(collapsed);
+
+    if (path.size() == 2 && std::iswalpha(path[0]) && path[1] == L':') {
+        path.push_back(L'\\');
+    }
+}
+
+}  // namespace
 
 UniquePidl ClonePidl(PCIDLIST_ABSOLUTE pidl) {
     if (!pidl) {
@@ -46,6 +109,8 @@ UniquePidl ParsePathToPidl(std::wstring_view path) {
     if (expanded.empty()) {
         return nullptr;
     }
+
+    NormalizeFileSystemSlashes(expanded);
 
     PIDLIST_ABSOLUTE rawPidl = nullptr;
     SFGAOF sfgaoOut = 0;

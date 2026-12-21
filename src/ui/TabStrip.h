@@ -7,6 +7,7 @@
 #include <wil/resource.h>
 
 #include <functional>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -54,6 +55,9 @@ public:
     int PreferredHeight() const noexcept;
 
     void SetItems(std::vector<TabStripItem> items);
+    void SetShowTabIcons(bool show);
+    bool ShowTabIcons() const noexcept { return m_showTabIcons; }
+    std::optional<RECT> TabRectAt(size_t index) const noexcept;
     void SetMaximized(bool maximized);
     void SetWindowActive(bool active);
     bool IsCaptionDragPoint(POINT clientPt) const noexcept;
@@ -131,6 +135,7 @@ private:
     bool m_maximized = false;
     bool m_windowActive = true;
     bool m_externalMaxHover = false;
+    bool m_showTabIcons = true;
     HitResult m_hover{};
     std::wstring m_lastTooltipText;
     bool m_trackingMouse = false;
@@ -140,6 +145,7 @@ private:
     bool m_draggingTab = false;
     size_t m_dragTabIndex = 0;
     POINT m_dragStartPt{};
+    HitResult m_pressedButton{};
 
     // External file drop target state
     DropTarget* m_dropTarget = nullptr;

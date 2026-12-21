@@ -24,6 +24,8 @@ public:
 
     bool Show(HWND ownerHwnd, UINT callbackMsg, TrayIconCallbacks callbacks);
     void Hide();
+    bool ReRegister();
+    void UpdateDpi(UINT dpi);
     bool IsVisible() const noexcept { return m_visible; }
 
     void HandleTrayMessage(LPARAM lParam);

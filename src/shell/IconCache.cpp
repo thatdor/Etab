@@ -111,9 +111,23 @@ HICON IconCache::LookupOrEnqueue(const std::wstring& key,
     HICON fallback = nullptr;
     {
         std::lock_guard<std::mutex> lock(m_mutex);
-        if (auto it = m_cache.find(key); it != m_cache.end() && it->second.icon) {
+        if (auto it = m_cache.find(key); it != m_cache.end() && (it->second.icon || it->second.useDefault)) {
             m_lruOrder.splice(m_lruOrder.begin(), m_lruOrder, it->second.lruIt);
-            return it->second.icon;
+            if (it->second.icon) {
+                return it->second.icon;
+            }
+            if (!m_defaultFolderIcon) {
+                SHFILEINFOW sfi{};
+                if (SHGetFileInfoW(
+                        L"folder",
+                        FILE_ATTRIBUTE_DIRECTORY,
+                        &sfi,
+                        sizeof(sfi),
+                        SHGFI_USEFILEATTRIBUTES | SHGFI_ICON | SHGFI_SMALLICON)) {
+                    m_defaultFolderIcon = sfi.hIcon;
+                }
+            }
+            return m_defaultFolderIcon;
         }
 
         if (!m_defaultFolderIcon) {
@@ -204,28 +218,28 @@ void IconCache::WorkerLoop() {
                 sizeof(sfi),
                 SHGFI_ICON | SHGFI_SMALLICON);
         }
-        if (!ok || !sfi.hIcon) {
-            SHGetFileInfoW(
-                L"folder",
-                FILE_ATTRIBUTE_DIRECTORY,
-                &sfi,
-                sizeof(sfi),
-                SHGFI_USEFILEATTRIBUTES | SHGFI_ICON | SHGFI_SMALLICON);
-        }
+        const bool gotRealIcon = (ok != 0 && sfi.hIcon != nullptr);
 
         bool stored = false;
         {
             std::lock_guard<std::mutex> lock(m_mutex);
             m_pendingKeys.erase(req.key);
-            if (!m_stopping && sfi.hIcon) {
+            if (!m_stopping && gotRealIcon) {
                 auto it = m_cache.find(req.key);
                 if (it != m_cache.end()) {
                     DestroyIcon(sfi.hIcon);
                 } else {
                     m_lruOrder.push_front(req.key);
-                    m_cache.emplace(req.key, CacheEntry{sfi.hIcon, m_lruOrder.begin()});
+                    m_cache.emplace(req.key, CacheEntry{sfi.hIcon, false, m_lruOrder.begin()});
                     EvictOverflowLocked();
                     stored = true;
+                }
+            } else if (!m_stopping && !gotRealIcon) {
+                auto it = m_cache.find(req.key);
+                if (it == m_cache.end()) {
+                    m_lruOrder.push_front(req.key);
+                    m_cache.emplace(req.key, CacheEntry{nullptr, true, m_lruOrder.begin()});
+                    EvictOverflowLocked();
                 }
             } else if (sfi.hIcon) {
                 DestroyIcon(sfi.hIcon);

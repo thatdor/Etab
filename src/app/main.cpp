@@ -1,5 +1,6 @@
 #include "app/AppConfig.h"
 #include "app/SingleInstance.h"
+#include "app/TextUtils.h"
 #include "input/AcceleratorRouter.h"
 #include "ipc/IpcServer.h"
 #include "shell/PidlUtils.h"
@@ -27,27 +28,11 @@ struct OleScope {
 };
 
 std::filesystem::path GetExeDir() {
-    wchar_t buf[MAX_PATH]{};
-    DWORD len = GetModuleFileNameW(nullptr, buf, MAX_PATH);
-    if (len == 0 || len >= MAX_PATH) {
-        return std::filesystem::current_path();
+    const std::filesystem::path mod = etab::GetCurrentModulePath();
+    if (!mod.empty()) {
+        return mod.parent_path();
     }
-    return std::filesystem::path(buf).parent_path();
-}
-
-std::string WideToUtf8(const std::wstring& wide) {
-    if (wide.empty()) {
-        return {};
-    }
-    int len = WideCharToMultiByte(
-        CP_UTF8, 0, wide.data(), static_cast<int>(wide.size()), nullptr, 0, nullptr, nullptr);
-    if (len <= 0) {
-        return {};
-    }
-    std::string utf8(static_cast<size_t>(len), '\0');
-    WideCharToMultiByte(
-        CP_UTF8, 0, wide.data(), static_cast<int>(wide.size()), utf8.data(), len, nullptr, nullptr);
-    return utf8;
+    return std::filesystem::current_path();
 }
 
 }  // namespace
@@ -59,21 +44,40 @@ int WINAPI wWinMain(HINSTANCE /*hInstance*/, HINSTANCE /*hPrevInstance*/, PWSTR 
     if (!args.newInstance) {
         singleInstance.Acquire();
         if (!singleInstance.IsPrimary()) {
-            nlohmann::json req;
-            if (!args.path.empty()) {
-                req = {
-                    {"cmd", args.selectMode ? "open_and_select" : "open_folder"},
-                    {"path", WideToUtf8(args.path)},
-                    {"new_tab", true},
-                    {"activate", true},
-                };
+            bool forwardedAll = false;
+            if (!args.paths.empty()) {
+                forwardedAll = true;
+                for (size_t i = 0; i < args.paths.size(); ++i) {
+                    const std::wstring& target = args.paths[i];
+                    bool selectThis = args.selectMode;
+                    if (!selectThis) {
+                        const DWORD attrs = GetFileAttributesW(target.c_str());
+                        if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+                            selectThis = true;
+                        }
+                    }
+                    nlohmann::json req = {
+                        {"cmd", selectThis ? "open_and_select" : "open_folder"},
+                        {"path", etab::WideToUtf8(target)},
+                        {"new_tab", true},
+                        {"activate", i + 1 == args.paths.size()},
+                    };
+                    std::string resp;
+                    if (!etab::IpcServer::SendSingleInstanceCommand(req.dump(), &resp, 2000)) {
+                        forwardedAll = false;
+                        break;
+                    }
+                }
             } else {
-                req = {{"cmd", "activate_window"}};
+                nlohmann::json req = {{"cmd", "activate_window"}};
+                std::string resp;
+                forwardedAll = etab::IpcServer::SendSingleInstanceCommand(req.dump(), &resp, 2000);
             }
-            std::string resp;
-            if (etab::IpcServer::SendSingleInstanceCommand(req.dump(), &resp, 2000)) {
+            if (forwardedAll) {
                 return 0;
             }
+            // Retry acquiring mutex once in case the previous primary exited during handoff.
+            singleInstance.Acquire();
         }
     }
 
@@ -103,11 +107,22 @@ int WINAPI wWinMain(HINSTANCE /*hInstance*/, HINSTANCE /*hPrevInstance*/, PWSTR 
             restored = mainWindow.RestoreSession();
         }
 
-        if (!args.path.empty()) {
-            if (args.selectMode) {
-                mainWindow.OpenNewTabAndSelectFile(args.path, true);
-            } else {
-                mainWindow.OpenNewTabPath(args.path, true);
+        if (!args.paths.empty()) {
+            for (size_t i = 0; i < args.paths.size(); ++i) {
+                const std::wstring& target = args.paths[i];
+                const bool activate = (i + 1 == args.paths.size());
+                bool selectThis = args.selectMode;
+                if (!selectThis) {
+                    const DWORD attrs = GetFileAttributesW(target.c_str());
+                    if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+                        selectThis = true;
+                    }
+                }
+                if (selectThis) {
+                    mainWindow.OpenNewTabAndSelectFile(target, activate);
+                } else {
+                    mainWindow.OpenNewTabPath(target, activate);
+                }
             }
         } else if (!restored) {
             mainWindow.OpenNewTab(nullptr, true);

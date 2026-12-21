@@ -82,6 +82,8 @@ public:
 
     void SetPinned(bool pinned) noexcept { m_pinned = pinned; }
     bool IsPinned() const noexcept { return m_pinned; }
+    void SetFolderSizesEnabled(bool enabled) noexcept { m_folderSizesEnabled = enabled; }
+    bool FolderSizesEnabled() const noexcept { return m_folderSizesEnabled; }
     void Touch() noexcept { m_lastAccessTick = GetTickCount64(); }
     ULONGLONG LastAccessTick() const noexcept { return m_lastAccessTick; }
     const std::wstring& SavedSelectedFilePath() const noexcept { return m_savedSelectedFilePath; }
@@ -166,6 +168,7 @@ private:
 
     PaneVisibilityConfig m_paneVis;
     bool m_pinned = false;
+    bool m_folderSizesEnabled = false;
     bool m_hasColor = false;
     COLORREF m_color = 0;
     ULONGLONG m_lastAccessTick = 0;
@@ -182,9 +185,13 @@ private:
     bool m_visible = false;
     uint32_t m_navCompleteCount = 0;
     std::wstring m_pendingSelectFilePath;
+    UniquePidl m_pendingSelectChildPidl;
     std::wstring m_savedSelectedFilePath;
     int m_pendingSelectRetries = 0;
     bool m_pendingSelectEdit = false;
+
+    std::optional<FOLDERVIEWMODE> m_savedViewMode;
+    int m_savedIconSize = -1;
 
     std::vector<TabHistoryItem> m_history;
     int m_historyIndex = -1;
