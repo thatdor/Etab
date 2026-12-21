@@ -121,33 +121,25 @@ inline void FrameSolidRect(HDC hdc, const RECT& rc, COLORREF color) noexcept {
     SelectObject(hdc, oldBrush);
 }
 
-inline void DrawBookmarkRibbonIcon(HDC hdc,
-                                   const RECT& iconRc,
-                                   COLORREF accentColor,
-                                   COLORREF fillColor) noexcept {
+inline void DrawFolderCornerBadge(HDC hdc,
+                                  const RECT& iconRc,
+                                  COLORREF badgeColor,
+                                  COLORREF haloColor) noexcept {
     if (!hdc || iconRc.right <= iconRc.left || iconRc.bottom <= iconRc.top) {
         return;
     }
     const int w = iconRc.right - iconRc.left;
-    const int h = iconRc.bottom - iconRc.top;
-    const int left = iconRc.left + (w * 3) / 16;
-    const int right = iconRc.right - (w * 3) / 16;
-    const int top = iconRc.top + (h * 2) / 16;
-    const int bottom = iconRc.bottom - (h * 2) / 16;
-    const int midX = (left + right) / 2;
-    const int notchY = bottom - (h * 4) / 16;
-    const POINT pts[5] = {
-        {left, top},
-        {right, top},
-        {right, bottom},
-        {midX, notchY},
-        {left, bottom},
-    };
+    const int d = (w * 6) / 16 < 5 ? 5 : (w * 6) / 16;
+    const int right = iconRc.right;
+    const int bottom = iconRc.bottom - (w * 1) / 16;
+    const int left = right - d;
+    const int top = bottom - d;
+
     HGDIOBJ oldBrush = SelectObject(hdc, GetStockObject(DC_BRUSH));
     HGDIOBJ oldPen = SelectObject(hdc, GetStockObject(DC_PEN));
-    const COLORREF prevBrush = SetDCBrushColor(hdc, fillColor);
-    const COLORREF prevPen = SetDCPenColor(hdc, accentColor);
-    Polygon(hdc, pts, 5);
+    const COLORREF prevBrush = SetDCBrushColor(hdc, badgeColor);
+    const COLORREF prevPen = SetDCPenColor(hdc, haloColor);
+    Ellipse(hdc, left, top, right, bottom);
     if (prevBrush != CLR_INVALID) {
         SetDCBrushColor(hdc, prevBrush);
     }

@@ -32,6 +32,7 @@ constexpr int kIdEditDefaultPath = 2023;
 constexpr int kIdComboLang = 2025;
 constexpr int kIdComboCloseLastTab = 2026;
 constexpr int kIdEditIdleHibernate = 2027;
+constexpr int kIdComboBmFolderIcon = 2028;
 constexpr int kIdChkTakeover = 2030;
 constexpr int kIdChkWinE = 2031;
 constexpr int kIdChkStartWithWin = 2032;
@@ -66,6 +67,7 @@ struct SettingsState {
     HWND chkShowTabIcons = nullptr;
     HWND editBmWidth = nullptr;
     HWND comboClipMode = nullptr;
+    HWND comboBmFolderIcon = nullptr;
     HWND editMaxLive = nullptr;
     HWND editIdleHibernate = nullptr;
     HWND editDefaultPath = nullptr;
@@ -143,6 +145,17 @@ LRESULT CALLBACK SettingsDlgWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
                                         ? SendMessageW(st->comboClipMode, CB_GETCURSEL, 0, 0)
                                         : 0;
             st->cfg.bookmark_clip_mode = (clipSel == 1) ? BookmarkClipMode::Right : BookmarkClipMode::Left;
+
+            const LRESULT iconStyleSel = st->comboBmFolderIcon
+                                             ? SendMessageW(st->comboBmFolderIcon, CB_GETCURSEL, 0, 0)
+                                             : 0;
+            if (iconStyleSel == 1) {
+                st->cfg.bookmark_folder_icon_style = BookmarkFolderIconStyle::MinimalOutline;
+            } else if (iconStyleSel == 2) {
+                st->cfg.bookmark_folder_icon_style = BookmarkFolderIconStyle::NativeWithBadge;
+            } else {
+                st->cfg.bookmark_folder_icon_style = BookmarkFolderIconStyle::NativeOpenFolder;
+            }
 
             const LRESULT langSel = st->comboLang
                                         ? SendMessageW(st->comboLang, CB_GETCURSEL, 0, 0)
@@ -253,7 +266,7 @@ std::optional<SettingsDialogResult> ShowSettingsDialog(
     st.font.reset(CreateFontIndirectW(&lf));
 
     const int clientW = ScaleDip(520, st.dpi);
-    const int clientH = ScaleDip(676, st.dpi);
+    const int clientH = ScaleDip(678, st.dpi);
     const DWORD style = WS_POPUP | WS_CAPTION | WS_SYSMENU;
     const DWORD exStyle = WS_EX_DLGMODALFRAME;
 
@@ -360,7 +373,14 @@ std::optional<SettingsDialogResult> ShowSettingsDialog(
     if (st.cfg.show_preview_pane) SendMessageW(st.chkPreviewPane, BM_SETCHECK, BST_CHECKED, 0);
     yPos += chkH + rowGap;
 
-    st.chkDetailsPane = addCheck(Tr(L"详细信息窗格 (Alt+Shift+P)", L"Details Pane (Alt+Shift+P)"), kIdChkDetailsPane, st.cfg.show_details_pane);
+    st.chkDetailsPane = makeCtrl(L"BUTTON", Tr(L"详细信息窗格 (Alt+Shift+P)", L"Details Pane (Alt+Shift+P)"),
+                                 WS_TABSTOP | BS_AUTOCHECKBOX, 0, pad, yPos, halfW, chkH, kIdChkDetailsPane);
+    if (st.cfg.show_details_pane) SendMessageW(st.chkDetailsPane, BM_SETCHECK, BST_CHECKED, 0);
+    st.chkShowTabIcons = makeCtrl(L"BUTTON", Tr(L"标签页标题显示图标", L"Show icons in tab titles"),
+                                  WS_TABSTOP | BS_AUTOCHECKBOX, 0, pad + halfW + ScaleDip(8, st.dpi), yPos, halfW, chkH, kIdChkShowTabIcons);
+    if (st.cfg.show_tab_icons) SendMessageW(st.chkShowTabIcons, BM_SETCHECK, BST_CHECKED, 0);
+    yPos += chkH + rowGap;
+
     st.chkDblGoUp = addCheck(Tr(L"双击文件区空白处返回上一级", L"Double-click blank area to go up"), kIdChkDblGoUp, st.cfg.double_click_blank_go_up);
     st.chkDblTabNew = addCheck(Tr(L"双击标签栏空白处新建标签", L"Double-click tab strip for new tab"), kIdChkDblTabNew, st.cfg.double_click_tabbar_new_tab);
     st.chkRestoreSession = addCheck(Tr(L"启动时自动恢复上次会话", L"Restore last session on startup"), kIdChkRestoreSession, st.cfg.restore_last_session);
@@ -370,8 +390,6 @@ std::optional<SettingsDialogResult> ShowSettingsDialog(
                                       kIdChkActivateExisting, st.cfg.activate_existing_tab_on_open);
     st.chkAutoSyncWs = addCheck(Tr(L"切换工作区后自动同步修改到该工作区", L"Auto-sync changes into active workspace"),
                                 kIdChkAutoSyncWs, st.cfg.auto_sync_active_workspace);
-    st.chkShowTabIcons = addCheck(Tr(L"标签页标题显示图标", L"Show icons in tab titles"),
-                                  kIdChkShowTabIcons, st.cfg.show_tab_icons);
 
     yPos += ScaleDip(4, st.dpi);
 
@@ -432,6 +450,21 @@ std::optional<SettingsDialogResult> ShowSettingsDialog(
             CB_SETCURSEL,
             st.cfg.bookmark_clip_mode == BookmarkClipMode::Right ? 1 : 0,
             0);
+    }
+
+    // Bookmark folder icon style
+    st.comboBmFolderIcon = addComboRow(Tr(L"书签目录图标样式：", L"Bookmark folder icon:"), kIdComboBmFolderIcon);
+    if (st.comboBmFolderIcon) {
+        SendMessageW(st.comboBmFolderIcon, CB_ADDSTRING, 0,
+                     reinterpret_cast<LPARAM>(Tr(L"原生打开文件夹 (系统图标)", L"Native Open Folder")));
+        SendMessageW(st.comboBmFolderIcon, CB_ADDSTRING, 0,
+                     reinterpret_cast<LPARAM>(Tr(L"极简细线文件夹 (现代风格)", L"Minimal Outline Folder")));
+        SendMessageW(st.comboBmFolderIcon, CB_ADDSTRING, 0,
+                     reinterpret_cast<LPARAM>(Tr(L"原生文件夹 + 主题色角标", L"Native Folder + Accent Badge")));
+        int sel = 0;
+        if (st.cfg.bookmark_folder_icon_style == BookmarkFolderIconStyle::MinimalOutline) sel = 1;
+        else if (st.cfg.bookmark_folder_icon_style == BookmarkFolderIconStyle::NativeWithBadge) sel = 2;
+        SendMessageW(st.comboBmFolderIcon, CB_SETCURSEL, sel, 0);
     }
 
     // Max live tabs

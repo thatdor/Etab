@@ -97,6 +97,16 @@ AppConfig LoadAppConfig(const std::filesystem::path& path) {
             const std::string mode = it->get<std::string>();
             cfg.bookmark_clip_mode = (mode == "right") ? BookmarkClipMode::Right : BookmarkClipMode::Left;
         }
+        if (auto it = j.find("bookmark_folder_icon_style"); it != j.end() && it->is_string()) {
+            const std::string style = it->get<std::string>();
+            if (style == "outline") {
+                cfg.bookmark_folder_icon_style = BookmarkFolderIconStyle::MinimalOutline;
+            } else if (style == "badge") {
+                cfg.bookmark_folder_icon_style = BookmarkFolderIconStyle::NativeWithBadge;
+            } else {
+                cfg.bookmark_folder_icon_style = BookmarkFolderIconStyle::NativeOpenFolder;
+            }
+        }
         if (auto it = j.find("double_click_blank_go_up"); it != j.end() && it->is_boolean()) {
             cfg.double_click_blank_go_up = it->get<bool>();
         }
@@ -177,6 +187,10 @@ bool SaveAppConfigAtomic(const std::filesystem::path& path, const AppConfig& cfg
         {"show_bookmark_bar", cfg.show_bookmark_bar},
         {"bookmark_max_width_dip", cfg.bookmark_max_width_dip},
         {"bookmark_clip_mode", cfg.bookmark_clip_mode == BookmarkClipMode::Right ? "right" : "left"},
+        {"bookmark_folder_icon_style",
+         cfg.bookmark_folder_icon_style == BookmarkFolderIconStyle::MinimalOutline
+             ? "outline"
+             : (cfg.bookmark_folder_icon_style == BookmarkFolderIconStyle::NativeWithBadge ? "badge" : "native_open")},
         {"double_click_blank_go_up", cfg.double_click_blank_go_up},
         {"double_click_tabbar_new_tab", cfg.double_click_tabbar_new_tab},
         {"restore_last_session", cfg.restore_last_session},

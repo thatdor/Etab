@@ -167,6 +167,7 @@ int main() {
         cfg.activate_existing_tab_on_open = true;
         cfg.auto_sync_active_workspace = true;
         cfg.show_tab_icons = false;
+        cfg.bookmark_folder_icon_style = etab::BookmarkFolderIconStyle::NativeWithBadge;
         const auto cfgPath = workDir / L"config.json";
         if (!etab::SaveAppConfigAtomic(cfgPath, cfg)) {
             std::printf("[FAIL] SaveAppConfigAtomic failed\n");
@@ -177,7 +178,8 @@ int main() {
             loaded.tray_hibernate_delay_seconds != 15 ||
             !loaded.activate_existing_tab_on_open ||
             !loaded.auto_sync_active_workspace ||
-            loaded.show_tab_icons) {
+            loaded.show_tab_icons ||
+            loaded.bookmark_folder_icon_style != etab::BookmarkFolderIconStyle::NativeWithBadge) {
             std::printf("[FAIL] M6 AppConfig roundtrip mismatch\n");
             return 1;
         }
@@ -187,6 +189,10 @@ int main() {
     // 2. IconCache::TrimToEntries
     {
         etab::IconCache cache;
+        if (!cache.GetOpenFolderIcon()) {
+            std::printf("[FAIL] IconCache::GetOpenFolderIcon returned null\n");
+            return 1;
+        }
         cache.SetMaxEntries(32);
         for (int i = 0; i < 8; ++i) {
             auto p = workDir / (L"ic_" + std::to_wstring(i) + L".txt");

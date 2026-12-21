@@ -68,6 +68,28 @@ HICON IconCache::GetFolderIcon() {
     return m_defaultFolderIcon;
 }
 
+HICON IconCache::GetOpenFolderIcon() {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    if (!m_openFolderIcon) {
+        SHSTOCKICONINFO sii{};
+        sii.cbSize = sizeof(sii);
+        if (SUCCEEDED(SHGetStockIconInfo(SIID_FOLDEROPEN, SHGSI_ICON | SHGSI_SMALLICON, &sii)) && sii.hIcon) {
+            m_openFolderIcon = sii.hIcon;
+        } else {
+            SHFILEINFOW sfi{};
+            if (SHGetFileInfoW(
+                    L"folder",
+                    FILE_ATTRIBUTE_DIRECTORY,
+                    &sfi,
+                    sizeof(sfi),
+                    SHGFI_USEFILEATTRIBUTES | SHGFI_ICON | SHGFI_SMALLICON | SHGFI_OPENICON)) {
+                m_openFolderIcon = sfi.hIcon;
+            }
+        }
+    }
+    return m_openFolderIcon;
+}
+
 void IconCache::EnsureWorkerStarted() {
     if (m_workerStarted || m_stopping) {
         return;
@@ -294,6 +316,10 @@ void IconCache::Shutdown() {
     if (m_defaultFolderIcon) {
         DestroyIcon(m_defaultFolderIcon);
         m_defaultFolderIcon = nullptr;
+    }
+    if (m_openFolderIcon) {
+        DestroyIcon(m_openFolderIcon);
+        m_openFolderIcon = nullptr;
     }
 }
 

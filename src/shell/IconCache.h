@@ -29,6 +29,7 @@ public:
     size_t CacheSize() const;
 
     HICON GetFolderIcon();
+    HICON GetOpenFolderIcon();
     HICON GetIconOrRequest(const std::wstring& path, HWND notifyHwnd, UINT notifyMsg);
     HICON GetIconForPidlOrRequest(PCIDLIST_ABSOLUTE pidl,
                                   const std::wstring& keyHint,
@@ -73,6 +74,7 @@ private:
     std::unordered_set<std::wstring> m_pendingKeys;
     std::deque<PendingRequest> m_queue;
     HICON m_defaultFolderIcon = nullptr;
+    HICON m_openFolderIcon = nullptr;
     bool m_stopping = false;
     bool m_workerStarted = false;
     std::thread m_worker;

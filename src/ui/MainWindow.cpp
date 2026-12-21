@@ -498,6 +498,8 @@ bool MainWindow::Create(int nCmdShow, bool enableSingleInstancePipe) {
             },
         });
     m_bookmarkBar.SetVisible(m_config.show_bookmark_bar);
+    m_bookmarkBar.SetFolderIconStyle(m_config.bookmark_folder_icon_style);
+    m_bookmarkMenu.SetFolderIconStyle(m_config.bookmark_folder_icon_style);
 
     m_folderSizePanel.Create(
         m_hwnd,
@@ -2488,6 +2490,8 @@ void MainWindow::OpenSettingsPage() {
     }
     m_bookmarkBar.SetMaxButtonWidthDip(m_config.bookmark_max_width_dip);
     m_bookmarkBar.SetClipMode(m_config.bookmark_clip_mode);
+    m_bookmarkBar.SetFolderIconStyle(m_config.bookmark_folder_icon_style);
+    m_bookmarkMenu.SetFolderIconStyle(m_config.bookmark_folder_icon_style);
     m_bookmarkBar.SetCloseMenuOnMiddleClick(m_config.close_menu_on_middle_click);
     LayoutChildren();
     m_bookmarkBar.Refresh();

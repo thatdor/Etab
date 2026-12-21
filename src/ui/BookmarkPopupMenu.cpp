@@ -81,6 +81,14 @@ void BookmarkPopupMenu::RebuildFont() {
     lf.lfQuality = CLEARTYPE_QUALITY;
     wcscpy_s(lf.lfFaceName, L"Segoe UI");
     m_font.reset(CreateFontIndirectW(&lf));
+
+    LOGFONTW iconLf{};
+    iconLf.lfHeight = -MulDiv(11, static_cast<int>(m_dpi), 72);
+    iconLf.lfWeight = FW_NORMAL;
+    iconLf.lfCharSet = DEFAULT_CHARSET;
+    iconLf.lfQuality = CLEARTYPE_QUALITY;
+    wcscpy_s(iconLf.lfFaceName, L"Segoe MDL2 Assets");
+    m_iconFont.reset(CreateFontIndirectW(&iconLf));
 }
 
 void BookmarkPopupMenu::ComputeGeometry(POINT screenPos, const RECT* anchorRect, RECT& outRect) {
@@ -318,21 +326,42 @@ void BookmarkPopupMenu::Paint(HDC hdc) {
             if (IsRectEmpty(&ir)) continue;
             const bool isDropTargetRow = (static_cast<int>(i) == m_dropHighlightRow);
             const bool activeRow = (static_cast<int>(i) == m_hoverIndex || static_cast<int>(i) == m_openChildIndex);
+            COLORREF rowBg = pal.popupBg;
             if (isDropTargetRow) {
-                FillSolidRect(memDc, ir, pal.accentFill);
+                rowBg = pal.accentFill;
+                FillSolidRect(memDc, ir, rowBg);
             } else if (activeRow) {
-                FillSolidRect(memDc, ir, pal.rowSelectBg);
+                rowBg = pal.rowSelectBg;
+                FillSolidRect(memDc, ir, rowBg);
             }
 
             const int iy = ir.top + ((ir.bottom - ir.top) - iconSize) / 2;
             const RECT iconRc{ir.left + Scale(6), iy, ir.left + Scale(6) + iconSize, iy + iconSize};
             if (item->type == BookmarkNodeType::Folder) {
-                HICON icon = m_iconCache ? m_iconCache->GetFolderIcon() : nullptr;
+                if (m_folderIconStyle == BookmarkFolderIconStyle::MinimalOutline && m_iconFont) {
+                    SelectObject(memDc, m_iconFont.get());
+                    SetTextColor(memDc, pal.iconEnabled);
+                    RECT glyphRc = iconRc;
+                    DrawTextW(memDc, L"\uE838", 1, &glyphRc,
+                              DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+                    if (m_font) SelectObject(memDc, m_font.get());
+                } else if (m_folderIconStyle == BookmarkFolderIconStyle::NativeWithBadge) {
+                    HICON icon = m_iconCache ? m_iconCache->GetFolderIcon() : nullptr;
+                    if (icon) {
+                        DrawIconEx(memDc, iconRc.left, iconRc.top, icon, iconSize, iconSize, 0, nullptr, DI_NORMAL);
+                    }
+                    DrawFolderCornerBadge(memDc, iconRc, pal.accent, rowBg);
+                } else {
+                    HICON icon = m_iconCache ? m_iconCache->GetOpenFolderIcon() : nullptr;
+                    if (icon) {
+                        DrawIconEx(memDc, iconRc.left, iconRc.top, icon, iconSize, iconSize, 0, nullptr, DI_NORMAL);
+                    }
+                }
+            } else {
+                HICON icon = m_iconCache ? m_iconCache->GetIconOrRequest(item->path, m_hwnd, kMsgIconReady) : nullptr;
                 if (icon) {
                     DrawIconEx(memDc, iconRc.left, iconRc.top, icon, iconSize, iconSize, 0, nullptr, DI_NORMAL);
                 }
-            } else {
-                DrawBookmarkRibbonIcon(memDc, iconRc, pal.accent, pal.accentFill);
             }
 
             RECT tr{
@@ -630,6 +659,7 @@ bool BookmarkMenuController::Show(HWND ownerHwnd,
 
     auto root = std::make_unique<BookmarkPopupMenu>(
         this, 0, std::move(parentFolderId), indexOffset);
+    root->m_folderIconStyle = m_folderIconStyle;
     if (!root->Create(ownerHwnd, screenPos, anchorRect, m_dpi, std::move(items), iconCache)) {
         return false;
     }
@@ -671,6 +701,7 @@ void BookmarkMenuController::OpenSubmenu(size_t parentDepth,
 
     POINT pos{itemScreenRect.right - 2, itemScreenRect.top - 4};
     auto sub = std::make_unique<BookmarkPopupMenu>(this, parentDepth + 1, folderNode->id, 0);
+    sub->m_folderIconStyle = m_folderIconStyle;
     if (sub->Create(m_ownerHwnd, pos, &itemScreenRect, m_dpi, std::move(childItems), m_iconCache)) {
         m_menus.push_back(std::move(sub));
     }

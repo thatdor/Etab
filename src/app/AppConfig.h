@@ -19,6 +19,12 @@ enum class BookmarkClipMode {
     Right,
 };
 
+enum class BookmarkFolderIconStyle {
+    NativeOpenFolder = 0,
+    MinimalOutline = 1,
+    NativeWithBadge = 2,
+};
+
 enum class CloseLastTabBehavior {
     Exit,
     OpenDefaultTab,
@@ -39,6 +45,7 @@ struct AppConfig {
     bool show_bookmark_bar = true;
     int bookmark_max_width_dip = 140;
     BookmarkClipMode bookmark_clip_mode = BookmarkClipMode::Left;
+    BookmarkFolderIconStyle bookmark_folder_icon_style = BookmarkFolderIconStyle::NativeOpenFolder;
     bool double_click_blank_go_up = true;
     bool double_click_tabbar_new_tab = true;
     bool restore_last_session = true;

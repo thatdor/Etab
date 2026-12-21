@@ -53,6 +53,7 @@ public:
     void SetDpi(UINT dpi);
     void SetMaxButtonWidthDip(int dip);
     void SetClipMode(BookmarkClipMode mode);
+    void SetFolderIconStyle(BookmarkFolderIconStyle style);
     void SetCloseMenuOnMiddleClick(bool closeOnMiddle);
     int PreferredHeight() const noexcept;
     void Refresh();
@@ -114,12 +115,14 @@ private:
     HWND m_tooltipHwnd = nullptr;
     UINT m_dpi = 96;
     wil::unique_hfont m_font;
+    wil::unique_hfont m_iconFont;
 
     BookmarkModel* m_model = nullptr;
     IconCache* m_iconCache = nullptr;
     BookmarkMenuController* m_menuController = nullptr;
     int m_maxButtonWidthDip = 140;
     BookmarkClipMode m_clipMode = BookmarkClipMode::Left;
+    BookmarkFolderIconStyle m_folderIconStyle = BookmarkFolderIconStyle::NativeOpenFolder;
     bool m_closeMenuOnMiddleClick = false;
     BookmarkBarCallbacks m_callbacks;
 

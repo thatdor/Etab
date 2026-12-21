@@ -404,6 +404,14 @@ void BookmarkBar::RebuildFont() {
     lf.lfQuality = CLEARTYPE_QUALITY;
     wcscpy_s(lf.lfFaceName, L"Segoe UI");
     m_font.reset(CreateFontIndirectW(&lf));
+
+    LOGFONTW iconLf{};
+    iconLf.lfHeight = -MulDiv(11, static_cast<int>(m_dpi), 72);
+    iconLf.lfWeight = FW_NORMAL;
+    iconLf.lfCharSet = DEFAULT_CHARSET;
+    iconLf.lfQuality = CLEARTYPE_QUALITY;
+    wcscpy_s(iconLf.lfFaceName, L"Segoe MDL2 Assets");
+    m_iconFont.reset(CreateFontIndirectW(&iconLf));
 }
 
 void BookmarkBar::SetBounds(int x, int y, int width, int height) {
@@ -441,6 +449,15 @@ void BookmarkBar::SetMaxButtonWidthDip(int dip) {
 void BookmarkBar::SetClipMode(BookmarkClipMode mode) {
     if (m_clipMode != mode) {
         m_clipMode = mode;
+        if (m_hwnd && IsWindow(m_hwnd)) {
+            InvalidateRect(m_hwnd, nullptr, FALSE);
+        }
+    }
+}
+
+void BookmarkBar::SetFolderIconStyle(BookmarkFolderIconStyle style) {
+    if (m_folderIconStyle != style) {
+        m_folderIconStyle = style;
         if (m_hwnd && IsWindow(m_hwnd)) {
             InvalidateRect(m_hwnd, nullptr, FALSE);
         }
@@ -601,25 +618,46 @@ void BookmarkBar::Paint(HDC hdc) {
             const bool dropFolderTarget = m_dragOverActive && !m_dropTargetFolderId.empty() && m_dropTargetFolderId == node.id;
             const bool dropFileTarget = m_dragOverActive && !m_dropTargetBookmarkId.empty() && m_dropTargetBookmarkId == node.id;
 
+            COLORREF btnBg = pal.barBg;
             if (dropFolderTarget || dropFileTarget) {
-                FillSolidRect(memDc, lay.rect, pal.accentFill);
+                btnBg = pal.accentFill;
+                FillSolidRect(memDc, lay.rect, btnBg);
                 if (dropFileTarget) {
                     FrameSolidRect(memDc, lay.rect, pal.dropTargetHighlight);
                 }
             } else if (hovered) {
-                FillSolidRect(memDc, lay.rect, pal.btnHoverBg);
+                btnBg = pal.btnHoverBg;
+                FillSolidRect(memDc, lay.rect, btnBg);
             }
 
             const int iy = lay.rect.top + ((lay.rect.bottom - lay.rect.top) - iconSize) / 2;
             const RECT iconRc{lay.rect.left + Scale(kPadLeftDip), iy,
                               lay.rect.left + Scale(kPadLeftDip) + iconSize, iy + iconSize};
             if (node.type == BookmarkNodeType::Folder) {
-                HICON icon = m_iconCache ? m_iconCache->GetFolderIcon() : nullptr;
+                if (m_folderIconStyle == BookmarkFolderIconStyle::MinimalOutline && m_iconFont) {
+                    SelectObject(memDc, m_iconFont.get());
+                    SetTextColor(memDc, pal.iconEnabled);
+                    RECT glyphRc = iconRc;
+                    DrawTextW(memDc, L"\uE838", 1, &glyphRc,
+                              DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+                    if (m_font) SelectObject(memDc, m_font.get());
+                } else if (m_folderIconStyle == BookmarkFolderIconStyle::NativeWithBadge) {
+                    HICON icon = m_iconCache ? m_iconCache->GetFolderIcon() : nullptr;
+                    if (icon) {
+                        DrawIconEx(memDc, iconRc.left, iconRc.top, icon, iconSize, iconSize, 0, nullptr, DI_NORMAL);
+                    }
+                    DrawFolderCornerBadge(memDc, iconRc, pal.accent, btnBg);
+                } else {
+                    HICON icon = m_iconCache ? m_iconCache->GetOpenFolderIcon() : nullptr;
+                    if (icon) {
+                        DrawIconEx(memDc, iconRc.left, iconRc.top, icon, iconSize, iconSize, 0, nullptr, DI_NORMAL);
+                    }
+                }
+            } else {
+                HICON icon = m_iconCache ? m_iconCache->GetIconOrRequest(node.path, m_hwnd, kMsgIconReady) : nullptr;
                 if (icon) {
                     DrawIconEx(memDc, iconRc.left, iconRc.top, icon, iconSize, iconSize, 0, nullptr, DI_NORMAL);
                 }
-            } else {
-                DrawBookmarkRibbonIcon(memDc, iconRc, pal.accent, pal.accentFill);
             }
 
             const int textLeft = iconRc.right + Scale(kIconTextGapDip);

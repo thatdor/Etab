@@ -1,5 +1,6 @@
 #pragma once
 
+#include "app/AppConfig.h"
 #include "app/BookmarkModel.h"
 #include "shell/IconCache.h"
 #include "ui/Theme.h"
@@ -79,7 +80,9 @@ private:
     HWND m_hwnd = nullptr;
     UINT m_dpi = 96;
     wil::unique_hfont m_font;
+    wil::unique_hfont m_iconFont;
     IconCache* m_iconCache = nullptr;
+    BookmarkFolderIconStyle m_folderIconStyle = BookmarkFolderIconStyle::NativeOpenFolder;
 
     std::vector<const BookmarkNode*> m_items;
     int m_width = 200;
@@ -146,6 +149,7 @@ public:
     void RefreshFromModel(const BookmarkModel* model);
 
     void NotifyIconsUpdated();
+    void SetFolderIconStyle(BookmarkFolderIconStyle style) noexcept { m_folderIconStyle = style; }
 
     // Helper for automated tests.
     bool SimulateMiddleClickItem(size_t depth, size_t itemIndex);
@@ -158,6 +162,7 @@ private:
     UINT m_dpi = 96;
     IconCache* m_iconCache = nullptr;
     bool m_closeOnMiddleClick = false;
+    BookmarkFolderIconStyle m_folderIconStyle = BookmarkFolderIconStyle::NativeOpenFolder;
     BookmarkPopupMenu* m_dragSourceMenu = nullptr;
     BookmarkPopupCallbacks m_callbacks;
     std::vector<std::unique_ptr<BookmarkPopupMenu>> m_menus;
