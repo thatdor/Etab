@@ -2,6 +2,7 @@
 #include "app/BookmarkModel.h"
 #include "app/I18n.h"
 #include "app/SessionStore.h"
+#include "app/TextUtils.h"
 #include "input/AcceleratorRouter.h"
 #include "input/MouseHookManager.h"
 #include "shell/PidlUtils.h"
@@ -115,7 +116,7 @@ int main() {
 
     const DWORD pid = GetCurrentProcessId();
     std::error_code ec;
-    const std::filesystem::path tempRoot = std::filesystem::temp_directory_path(ec);
+    const std::filesystem::path tempRoot(etab::ResolveLongPath(std::filesystem::temp_directory_path(ec).wstring()));
     const std::filesystem::path dataDir = tempRoot / (L"etab_m2_data_" + std::to_wstring(pid));
     const std::filesystem::path parentDir = tempRoot / (L"etab_m2_parent_" + std::to_wstring(pid));
     const std::filesystem::path childDir = parentDir / L"child_dir";

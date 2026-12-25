@@ -81,6 +81,12 @@ std::wstring ToLowerTrimmed(std::wstring_view sv) {
 
 std::wstring NormalizePathKey(std::wstring_view sv) {
     std::wstring s(sv);
+    if (s.find(L"://") == std::wstring::npos) {
+        for (auto& ch : s) {
+            if (ch == L'/') ch = L'\\';
+        }
+        s = ResolveLongPath(s);
+    }
     for (auto& ch : s) {
         ch = static_cast<wchar_t>(std::towlower(ch));
     }

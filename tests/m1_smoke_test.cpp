@@ -1,4 +1,5 @@
 #include "app/AppConfig.h"
+#include "app/TextUtils.h"
 #include "input/AcceleratorRouter.h"
 #include "shell/ExplorerSite.h"
 #include "shell/PidlUtils.h"
@@ -104,7 +105,7 @@ int main() {
 
     const DWORD pid = GetCurrentProcessId();
     std::error_code ec;
-    const std::filesystem::path tempRoot = std::filesystem::temp_directory_path(ec);
+    const std::filesystem::path tempRoot(etab::ResolveLongPath(std::filesystem::temp_directory_path(ec).wstring()));
     const std::filesystem::path lockTestDir = tempRoot / (L"etab_m1_locktest_" + std::to_wstring(pid));
     std::filesystem::remove_all(lockTestDir, ec);
     if (!std::filesystem::create_directories(lockTestDir, ec)) {

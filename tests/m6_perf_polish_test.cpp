@@ -1,6 +1,7 @@
 #include "app/AppConfig.h"
 #include "app/AtomicFile.h"
 #include "app/SessionStore.h"
+#include "app/TextUtils.h"
 #include "integration/ExplorerIntegration.h"
 #include "search/EverythingClient.h"
 #include "search/FolderSizeCalculator.h"
@@ -145,7 +146,7 @@ int main() {
 
     const DWORD pid = GetCurrentProcessId();
     std::error_code ec;
-    const std::filesystem::path tempRoot = std::filesystem::temp_directory_path(ec);
+    const std::filesystem::path tempRoot(etab::ResolveLongPath(std::filesystem::temp_directory_path(ec).wstring()));
     const std::filesystem::path workDir = tempRoot / (L"etab_m6_work_" + std::to_wstring(pid));
     std::filesystem::remove_all(workDir, ec);
     std::filesystem::create_directories(workDir, ec);
@@ -395,6 +396,22 @@ int main() {
             std::printf("[FAIL] activate_existing_tab_on_open opened duplicate tab (count %zu -> %zu, active=%zu)\n",
                         tabsBeforeDedup, win.TabCount(), win.ActiveTabIndex().value_or(99));
             return 1;
+        }
+        {
+            const DWORD shortLen = GetShortPathNameW(dirA.wstring().c_str(), nullptr, 0);
+            if (shortLen > 1) {
+                std::wstring shortDirA(shortLen, L'\0');
+                const DWORD written = GetShortPathNameW(dirA.wstring().c_str(), shortDirA.data(), shortLen);
+                if (written > 0 && written < shortLen) {
+                    shortDirA.resize(written);
+                    win.OpenNewTabPath(shortDirA, true);
+                    if (win.TabCount() != tabsBeforeDedup || win.ActiveTabIndex().value_or(99) != 0) {
+                        std::printf("[FAIL] activate_existing_tab_on_open opened duplicate tab for 8.3 short path '%ls' (count %zu -> %zu, active=%zu)\n",
+                                    shortDirA.c_str(), tabsBeforeDedup, win.TabCount(), win.ActiveTabIndex().value_or(99));
+                        return 1;
+                    }
+                }
+            }
         }
         std::printf("[PASS] Duplicate path tab deduplication verified\n");
 

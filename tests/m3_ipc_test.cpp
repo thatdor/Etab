@@ -1,4 +1,5 @@
 #include "app/AppConfig.h"
+#include "app/TextUtils.h"
 #include "ipc/IpcServer.h"
 #include "ui/MainWindow.h"
 
@@ -130,7 +131,7 @@ int main() {
 
     const DWORD pid = GetCurrentProcessId();
     std::error_code ec;
-    const std::filesystem::path tempRoot = std::filesystem::temp_directory_path(ec);
+    const std::filesystem::path tempRoot(etab::ResolveLongPath(std::filesystem::temp_directory_path(ec).wstring()));
     const std::filesystem::path dataDir = tempRoot / (L"etab_m3_data_" + std::to_wstring(pid));
     const std::filesystem::path testDir = tempRoot / (L"etab_m3_files_" + std::to_wstring(pid));
     const std::filesystem::path subDir = testDir / L"sub";

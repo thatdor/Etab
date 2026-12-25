@@ -1,4 +1,5 @@
 #include "app/AppConfig.h"
+#include "app/TextUtils.h"
 #include "integration/ExplorerIntegration.h"
 #include "integration/WinEHook.h"
 #include "ui/MainWindow.h"
@@ -93,7 +94,7 @@ int main() {
 
     const DWORD pid = GetCurrentProcessId();
     std::error_code ec;
-    const std::filesystem::path tempRoot = std::filesystem::temp_directory_path(ec);
+    const std::filesystem::path tempRoot(etab::ResolveLongPath(std::filesystem::temp_directory_path(ec).wstring()));
     const std::filesystem::path dataDir = tempRoot / (L"etab_m4_data_" + std::to_wstring(pid));
     std::filesystem::remove_all(dataDir, ec);
     std::filesystem::create_directories(dataDir, ec);

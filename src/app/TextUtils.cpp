@@ -52,4 +52,21 @@ std::filesystem::path GetCurrentModulePath() {
     return {};
 }
 
+std::wstring ResolveLongPath(std::wstring_view path) {
+    std::wstring s(path);
+    if (s.empty() || s.find(L'~') == std::wstring::npos) {
+        return s;
+    }
+    const DWORD needed = GetLongPathNameW(s.c_str(), nullptr, 0);
+    if (needed > 1) {
+        std::wstring out(needed, L'\0');
+        const DWORD written = GetLongPathNameW(s.c_str(), out.data(), needed);
+        if (written > 0 && written < needed) {
+            out.resize(written);
+            return out;
+        }
+    }
+    return s;
+}
+
 }  // namespace etab

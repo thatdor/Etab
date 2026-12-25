@@ -1,6 +1,7 @@
 #include "app/AppConfig.h"
 #include "app/I18n.h"
 #include "app/SessionStore.h"
+#include "app/TextUtils.h"
 #include "integration/ExplorerIntegration.h"
 #include "ipc/IpcServer.h"
 #include "search/EverythingClient.h"
@@ -96,7 +97,7 @@ int main() {
 
     const DWORD pid = GetCurrentProcessId();
     std::error_code ec;
-    const std::filesystem::path tempRoot = std::filesystem::temp_directory_path(ec);
+    const std::filesystem::path tempRoot(etab::ResolveLongPath(std::filesystem::temp_directory_path(ec).wstring()));
     const std::filesystem::path workDir = tempRoot / (L"etab_m5_work_" + std::to_wstring(pid));
     std::filesystem::remove_all(workDir, ec);
     std::filesystem::create_directories(workDir, ec);
