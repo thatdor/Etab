@@ -398,7 +398,7 @@ bool TabSession::NavigateAndSelectFile(std::wstring_view filePath) {
     return true;
 }
 
-bool TabSession::SelectFileInCurrentView(std::wstring_view filePath, bool beginEdit) {
+bool TabSession::SelectFileInCurrentView(std::wstring_view filePath, bool beginEdit, bool focusItem) {
     if (!m_browser || filePath.empty()) {
         return false;
     }
@@ -444,7 +444,10 @@ bool TabSession::SelectFileInCurrentView(std::wstring_view filePath, bool beginE
         return false;
     }
 
-    DWORD flags = SVSI_SELECT | SVSI_DESELECTOTHERS | SVSI_ENSUREVISIBLE | SVSI_FOCUSED;
+    DWORD flags = SVSI_SELECT | SVSI_DESELECTOTHERS | SVSI_ENSUREVISIBLE;
+    if (focusItem || beginEdit) {
+        flags |= SVSI_FOCUSED;
+    }
     if (beginEdit) {
         FocusView();
         flags |= SVSI_EDIT;
@@ -1084,7 +1087,7 @@ UniquePidl TabSession::ResolveFolderPidlByDisplayName(std::wstring_view displayN
     return nullptr;
 }
 
-bool TabSession::SelectItemByAbsolutePidl(PCIDLIST_ABSOLUTE absPidl, bool focusView) {
+bool TabSession::SelectItemByAbsolutePidl(PCIDLIST_ABSOLUTE absPidl, bool focusView, bool focusItem) {
     if (!m_browser || !absPidl) {
         return false;
     }
@@ -1096,11 +1099,15 @@ bool TabSession::SelectItemByAbsolutePidl(PCIDLIST_ABSOLUTE absPidl, bool focusV
     if (FAILED(m_browser->GetCurrentView(IID_PPV_ARGS(&folderView))) || !folderView) {
         return false;
     }
+    DWORD flags = SVSI_SELECT | SVSI_DESELECTOTHERS | SVSI_ENSUREVISIBLE;
+    if (focusItem || focusView) {
+        flags |= SVSI_FOCUSED;
+    }
     const HRESULT hr = folderView->SelectAndPositionItems(
         1,
         &childPidl,
         nullptr,
-        SVSI_SELECT | SVSI_DESELECTOTHERS | SVSI_ENSUREVISIBLE | SVSI_FOCUSED);
+        flags);
     if (SUCCEEDED(hr) && focusView) {
         FocusView();
     }

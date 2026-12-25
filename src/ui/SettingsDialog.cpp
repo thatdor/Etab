@@ -148,13 +148,32 @@ LRESULT CALLBACK SettingsDlgWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
 
             const LRESULT iconStyleSel = st->comboBmFolderIcon
                                              ? SendMessageW(st->comboBmFolderIcon, CB_GETCURSEL, 0, 0)
-                                             : 0;
-            if (iconStyleSel == 1) {
-                st->cfg.bookmark_folder_icon_style = BookmarkFolderIconStyle::MinimalOutline;
-            } else if (iconStyleSel == 2) {
-                st->cfg.bookmark_folder_icon_style = BookmarkFolderIconStyle::NativeWithBadge;
-            } else {
+                                             : 1;
+            switch (iconStyleSel) {
+            case 0:
+                st->cfg.bookmark_folder_icon_style = BookmarkFolderIconStyle::NativeStuffedFolder;
+                break;
+            case 1:
                 st->cfg.bookmark_folder_icon_style = BookmarkFolderIconStyle::NativeOpenFolder;
+                break;
+            case 2:
+                st->cfg.bookmark_folder_icon_style = BookmarkFolderIconStyle::NativeLibraryFolder;
+                break;
+            case 3:
+                st->cfg.bookmark_folder_icon_style = BookmarkFolderIconStyle::OutlineOpenFolder;
+                break;
+            case 4:
+                st->cfg.bookmark_folder_icon_style = BookmarkFolderIconStyle::OutlineFolder;
+                break;
+            case 5:
+                st->cfg.bookmark_folder_icon_style = BookmarkFolderIconStyle::OutlineLibrary;
+                break;
+            case 6:
+                st->cfg.bookmark_folder_icon_style = BookmarkFolderIconStyle::NativeWithBadge;
+                break;
+            default:
+                st->cfg.bookmark_folder_icon_style = BookmarkFolderIconStyle::NativeOpenFolder;
+                break;
             }
 
             const LRESULT langSel = st->comboLang
@@ -395,8 +414,8 @@ std::optional<SettingsDialogResult> ShowSettingsDialog(
 
     auto addComboRow = [&](const wchar_t* label, int id) -> HWND {
         makeCtrl(L"STATIC", label, SS_CENTERIMAGE, 0, pad, yPos, labelW, editH, 0);
-        HWND cb = makeCtrl(L"COMBOBOX", L"", WS_TABSTOP | CBS_DROPDOWNLIST, 0,
-                           pad + labelW + ScaleDip(8, st.dpi), yPos, ctrlW, ScaleDip(120, st.dpi), id);
+        HWND cb = makeCtrl(L"COMBOBOX", L"", WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST, 0,
+                           pad + labelW + ScaleDip(8, st.dpi), yPos, ctrlW, ScaleDip(240, st.dpi), id);
         yPos += editH + ScaleDip(6, st.dpi);
         return cb;
     };
@@ -456,14 +475,29 @@ std::optional<SettingsDialogResult> ShowSettingsDialog(
     st.comboBmFolderIcon = addComboRow(Tr(L"书签目录图标样式：", L"Bookmark folder icon:"), kIdComboBmFolderIcon);
     if (st.comboBmFolderIcon) {
         SendMessageW(st.comboBmFolderIcon, CB_ADDSTRING, 0,
-                     reinterpret_cast<LPARAM>(Tr(L"原生打开文件夹 (系统图标)", L"Native Open Folder")));
+                     reinterpret_cast<LPARAM>(Tr(L"原生 · 装满内容的文件夹", L"Native · Stuffed Folder")));
         SendMessageW(st.comboBmFolderIcon, CB_ADDSTRING, 0,
-                     reinterpret_cast<LPARAM>(Tr(L"极简细线文件夹 (现代风格)", L"Minimal Outline Folder")));
+                     reinterpret_cast<LPARAM>(Tr(L"原生 · 打开状态的文件夹", L"Native · Open Folder")));
         SendMessageW(st.comboBmFolderIcon, CB_ADDSTRING, 0,
-                     reinterpret_cast<LPARAM>(Tr(L"原生文件夹 + 主题色角标", L"Native Folder + Accent Badge")));
-        int sel = 0;
-        if (st.cfg.bookmark_folder_icon_style == BookmarkFolderIconStyle::MinimalOutline) sel = 1;
-        else if (st.cfg.bookmark_folder_icon_style == BookmarkFolderIconStyle::NativeWithBadge) sel = 2;
+                     reinterpret_cast<LPARAM>(Tr(L"原生 · 系统库文件夹", L"Native · Library Folder")));
+        SendMessageW(st.comboBmFolderIcon, CB_ADDSTRING, 0,
+                     reinterpret_cast<LPARAM>(Tr(L"线框 · 打开的细线文件夹", L"Outline · Open Folder")));
+        SendMessageW(st.comboBmFolderIcon, CB_ADDSTRING, 0,
+                     reinterpret_cast<LPARAM>(Tr(L"线框 · 经典细线文件夹", L"Outline · Classic Folder")));
+        SendMessageW(st.comboBmFolderIcon, CB_ADDSTRING, 0,
+                     reinterpret_cast<LPARAM>(Tr(L"线框 · 书架 / 分组库", L"Outline · Library")));
+        SendMessageW(st.comboBmFolderIcon, CB_ADDSTRING, 0,
+                     reinterpret_cast<LPARAM>(Tr(L"原生 · 文件夹 + 主题色角标", L"Native · Folder + Accent Badge")));
+        int sel = 1;
+        switch (st.cfg.bookmark_folder_icon_style) {
+        case BookmarkFolderIconStyle::NativeStuffedFolder: sel = 0; break;
+        case BookmarkFolderIconStyle::NativeOpenFolder: sel = 1; break;
+        case BookmarkFolderIconStyle::NativeLibraryFolder: sel = 2; break;
+        case BookmarkFolderIconStyle::OutlineOpenFolder: sel = 3; break;
+        case BookmarkFolderIconStyle::OutlineFolder: sel = 4; break;
+        case BookmarkFolderIconStyle::OutlineLibrary: sel = 5; break;
+        case BookmarkFolderIconStyle::NativeWithBadge: sel = 6; break;
+        }
         SendMessageW(st.comboBmFolderIcon, CB_SETCURSEL, sel, 0);
     }
 

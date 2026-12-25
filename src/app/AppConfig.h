@@ -10,7 +10,7 @@
 namespace etab {
 
 #ifndef ETAB_VERSION_WSTR
-#define ETAB_VERSION_WSTR L"0.3.0"
+#define ETAB_VERSION_WSTR L"0.3.1"
 #endif
 inline constexpr const wchar_t* kAppVersion = ETAB_VERSION_WSTR;
 
@@ -20,9 +20,13 @@ enum class BookmarkClipMode {
 };
 
 enum class BookmarkFolderIconStyle {
-    NativeOpenFolder = 0,
-    MinimalOutline = 1,
-    NativeWithBadge = 2,
+    NativeOpenFolder = 0,     // 1B: SIID_FOLDEROPEN (default)
+    NativeStuffedFolder = 1,  // 1A: SIID_STUFFEDFOLDER
+    NativeLibraryFolder = 2,  // 1C: FOLDERID_Libraries (imageres.dll -1023)
+    OutlineOpenFolder = 3,    // 2A: Segoe MDL2 \uE838
+    OutlineFolder = 4,        // 2B: Segoe MDL2 \uE8B7
+    OutlineLibrary = 5,       // 2C: Segoe MDL2 \uE8F1
+    NativeWithBadge = 6,      // existing: native folder + accent corner badge
 };
 
 enum class CloseLastTabBehavior {

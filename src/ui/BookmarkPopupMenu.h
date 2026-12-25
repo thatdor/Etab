@@ -168,4 +168,13 @@ private:
     std::vector<std::unique_ptr<BookmarkPopupMenu>> m_menus;
 };
 
+void DrawBookmarkFolderIcon(HDC hdc,
+                            const RECT& iconRc,
+                            BookmarkFolderIconStyle style,
+                            IconCache* iconCache,
+                            HFONT iconFont,
+                            HFONT restoreFont,
+                            const ThemePalette& pal,
+                            COLORREF bgColor) noexcept;
+
 }  // namespace etab

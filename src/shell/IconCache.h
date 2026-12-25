@@ -30,6 +30,8 @@ public:
 
     HICON GetFolderIcon();
     HICON GetOpenFolderIcon();
+    HICON GetStuffedFolderIcon();
+    HICON GetLibraryFolderIcon();
     HICON GetIconOrRequest(const std::wstring& path, HWND notifyHwnd, UINT notifyMsg);
     HICON GetIconForPidlOrRequest(PCIDLIST_ABSOLUTE pidl,
                                   const std::wstring& keyHint,
@@ -55,6 +57,7 @@ private:
         UINT notifyMsg = 0;
     };
 
+    HICON EnsureDefaultFolderIconLocked();
     HICON LookupOrEnqueue(const std::wstring& key,
                           const std::wstring& path,
                           PCIDLIST_ABSOLUTE pidl,
@@ -75,6 +78,8 @@ private:
     std::deque<PendingRequest> m_queue;
     HICON m_defaultFolderIcon = nullptr;
     HICON m_openFolderIcon = nullptr;
+    HICON m_stuffedFolderIcon = nullptr;
+    HICON m_libraryFolderIcon = nullptr;
     bool m_stopping = false;
     bool m_workerStarted = false;
     std::thread m_worker;

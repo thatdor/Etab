@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cwctype>
+#include <filesystem>
 
 namespace etab {
 namespace {
@@ -34,6 +35,16 @@ std::wstring ToLowerStr(std::wstring_view sv) {
         ch = static_cast<wchar_t>(std::towlower(ch));
     }
     return out;
+}
+
+bool IsParentDirQuery(std::wstring_view query) noexcept {
+    while (!query.empty() && std::iswspace(query.front())) {
+        query.remove_prefix(1);
+    }
+    while (!query.empty() && std::iswspace(query.back())) {
+        query.remove_suffix(1);
+    }
+    return query == L".." || query == L"..\\" || query == L"../";
 }
 
 bool TryParseDeepQuery(std::wstring_view query, std::wstring& outDeepQuery) {
@@ -440,6 +451,9 @@ void QuickSearchOverlay::SetQueryForTest(const std::wstring& query) {
 std::wstring QuickSearchOverlay::SelectedMatchName() const {
     const auto& src = m_deepSearchMode ? m_deepItems : m_items;
     if (m_selectedIndex < m_matches.size()) {
+        if (m_matches[m_selectedIndex].isParentNav) {
+            return L"..";
+        }
         const size_t idx = m_matches[m_selectedIndex].itemIndex;
         if (idx < src.size()) {
             return src[idx].displayName;
@@ -600,6 +614,7 @@ void QuickSearchOverlay::Refilter() {
     m_selectedIndex = 0;
     m_scrollOffset = 0;
 
+    const bool parentQuery = IsParentDirQuery(m_query);
     const std::wstring queryLower = ToLowerStr(m_query);
     for (size_t i = 0; i < m_items.size(); ++i) {
         const FuzzyMatchResult mr = MatchWithHighlights(
@@ -608,7 +623,7 @@ void QuickSearchOverlay::Refilter() {
             m_itemMeta[i].pinyin,
             m_items[i].isFolder);
         if (mr.score > 0) {
-            m_matches.push_back(MatchEntry{i, mr.score, mr.highlightRanges});
+            m_matches.push_back(MatchEntry{i, mr.score, mr.highlightRanges, false});
         }
     }
 
@@ -619,21 +634,50 @@ void QuickSearchOverlay::Refilter() {
         return m_itemMeta[a.itemIndex].lowerName < m_itemMeta[b.itemIndex].lowerName;
     });
 
+    if (parentQuery) {
+        m_matches.insert(
+            m_matches.begin(),
+            MatchEntry{
+                .itemIndex = 0,
+                .score = 1000000,
+                .highlightRanges = {{0, 2}},
+                .isParentNav = true,
+            });
+    }
+
     NotifyHighlightChanged();
 }
 
 void QuickSearchOverlay::NotifyHighlightChanged() {
-    if (m_deepSearchMode || m_matches.empty() || m_selectedIndex >= m_matches.size()) {
+    if (m_deepSearchMode || m_matches.empty() || m_selectedIndex >= m_matches.size() ||
+        m_matches[m_selectedIndex].isParentNav) {
         return;
     }
     const size_t idx = m_matches[m_selectedIndex].itemIndex;
     if (idx < m_items.size() && m_callbacks.onHighlightItem) {
+        const bool prevSuppress = m_suppressDeactivate;
+        const bool wasOpen = IsOpen();
+        const bool editHadFocus = (m_editHwnd && GetFocus() == m_editHwnd);
+        m_suppressDeactivate = true;
         m_callbacks.onHighlightItem(m_items[idx]);
+        if (wasOpen && IsOpen() && editHadFocus &&
+            m_editHwnd && IsWindow(m_editHwnd) && GetFocus() != m_editHwnd) {
+            SetFocus(m_editHwnd);
+        }
+        m_suppressDeactivate = prevSuppress;
     }
 }
 
 void QuickSearchOverlay::TriggerSelected(bool locateOnly) {
     if (m_matches.empty() || m_selectedIndex >= m_matches.size()) {
+        return;
+    }
+    if (m_matches[m_selectedIndex].isParentNav) {
+        auto cb = m_callbacks.onGoUp;
+        Hide(false);
+        if (cb) {
+            cb();
+        }
         return;
     }
     const size_t idx = m_matches[m_selectedIndex].itemIndex;
@@ -666,6 +710,21 @@ void QuickSearchOverlay::TriggerSelected(bool locateOnly) {
 
 void QuickSearchOverlay::CopySelectedPath() {
     if (m_matches.empty() || m_selectedIndex >= m_matches.size()) {
+        return;
+    }
+    if (m_matches[m_selectedIndex].isParentNav) {
+        ViewItemEntry parentEntry;
+        parentEntry.displayName = L"..";
+        parentEntry.isFolder = true;
+        if (!m_scopeFolderPath.empty()) {
+            const std::wstring parentPath = std::filesystem::path(m_scopeFolderPath).parent_path().wstring();
+            parentEntry.fullPath = parentPath.empty() ? m_scopeFolderPath : parentPath;
+        }
+        auto cb = m_callbacks.onCopyItemPath;
+        Hide(true);
+        if (cb) {
+            cb(parentEntry);
+        }
         return;
     }
     const size_t idx = m_matches[m_selectedIndex].itemIndex;
@@ -811,9 +870,7 @@ void QuickSearchOverlay::Paint(HDC hdc) {
         const size_t rows = std::min<size_t>(m_matches.size() - m_scrollOffset, kMaxVisibleRows);
         for (size_t r = 0; r < rows; ++r) {
             const size_t matchIdx = m_scrollOffset + r;
-            const size_t itemIdx = m_matches[matchIdx].itemIndex;
-            if (itemIdx >= srcItems.size()) continue;
-            const auto& item = srcItems[itemIdx];
+            const auto& match = m_matches[matchIdx];
 
             RECT rowRc{
                 Scale(4),
@@ -830,6 +887,47 @@ void QuickSearchOverlay::Paint(HDC hdc) {
             } else if (isHover) {
                 FillSolidRect(memDc, rowRc, pal.rowHoverBg);
             }
+
+            if (match.isParentNav) {
+                HICON icon = m_iconCache ? m_iconCache->GetFolderIcon() : nullptr;
+                int textLeft = rowRc.left + Scale(8);
+                if (icon) {
+                    const int iconTop = rowRc.top + (rowH - iconSize) / 2;
+                    DrawIconEx(memDc, textLeft, iconTop, icon, iconSize, iconSize, 0, nullptr, DI_NORMAL);
+                }
+                textLeft += iconSize + Scale(8);
+
+                const int chevLeft = rowRc.right - Scale(18);
+                const int hintW = Scale(96);
+                RECT nameRc{textLeft, rowRc.top, std::max(textLeft, chevLeft - hintW - Scale(6)), rowRc.bottom};
+                DrawHighlightedText(
+                    memDc,
+                    L"..",
+                    nameRc,
+                    m_font.get(),
+                    m_boldFont.get(),
+                    pal.textPrimary,
+                    pal.matchHighlightText,
+                    pal.matchHighlightBg,
+                    Scale(4),
+                    match.highlightRanges);
+
+                if (m_badgeFont) SelectObject(memDc, m_badgeFont.get());
+                RECT hintRc{std::max(textLeft, chevLeft - hintW), rowRc.top, chevLeft - Scale(4), rowRc.bottom};
+                SetTextColor(memDc, pal.textSecondary);
+                const wchar_t* parentLabel = Tr(L"上一级目录", L"Parent folder");
+                DrawTextW(memDc, parentLabel, -1, &hintRc, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+
+                if (m_font) SelectObject(memDc, m_font.get());
+                RECT chevRc{chevLeft, rowRc.top, rowRc.right - Scale(6), rowRc.bottom};
+                SetTextColor(memDc, pal.textSecondary);
+                DrawTextW(memDc, L"\u203A", 1, &chevRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+                continue;
+            }
+
+            const size_t itemIdx = match.itemIndex;
+            if (itemIdx >= srcItems.size()) continue;
+            const auto& item = srcItems[itemIdx];
 
             HICON icon = nullptr;
             if (m_iconCache) {
@@ -1001,6 +1099,12 @@ LRESULT QuickSearchOverlay::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam
     switch (msg) {
     case WM_ERASEBKGND:
         return 1;
+
+    case WM_SETFOCUS:
+        if (m_editHwnd && IsWindow(m_editHwnd)) {
+            SetFocus(m_editHwnd);
+        }
+        return 0;
 
     case WM_DESTROY:
         m_backBuffer.Reset();

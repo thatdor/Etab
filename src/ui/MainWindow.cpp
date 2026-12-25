@@ -2288,9 +2288,6 @@ void MainWindow::ShowSettingsMenu(POINT screenPt) {
         kDblClickTabNew = 131,
         kRestoreSession = 132,
         kCloseToTray = 133,
-        kTakeoverFolder = 140,
-        kInterceptWinE = 141,
-        kStartWithWin = 142,
         kImportOneCommander = 150,
         kOpenDataDir = 151,
         kExitApp = 152,
@@ -2346,13 +2343,6 @@ void MainWindow::ShowSettingsMenu(POINT screenPt) {
     AppendMenuW(menu, flags(m_config.double_click_tabbar_new_tab), kDblClickTabNew, Tr(L"双击标签栏空白新建标签", L"Double-click tab strip for new tab"));
     AppendMenuW(menu, flags(m_config.restore_last_session), kRestoreSession, Tr(L"启动时恢复上次会话", L"Restore last session on startup"));
     AppendMenuW(menu, flags(m_config.close_to_tray), kCloseToTray, Tr(L"关闭到系统托盘", L"Close to system tray"));
-    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(menu, flags(IsDefaultFolderTakeoverEnabled()), kTakeoverFolder,
-                Tr(L"[可选] 接管默认文件夹打开 (HKCU)", L"[Optional] Take over default folder open (HKCU)"));
-    AppendMenuW(menu, flags(m_config.intercept_win_e), kInterceptWinE,
-                Tr(L"[可选] 接管 Win+E 快捷键", L"[Optional] Intercept Win+E shortcut"));
-    AppendMenuW(menu, flags(IsStartWithWindowsEnabled()), kStartWithWin,
-                Tr(L"[可选] 开机自动启动 (HKCU)", L"[Optional] Start with Windows (HKCU)"));
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, kImportOneCommander, Tr(L"导入 OneCommander 收藏夹", L"Import OneCommander Favorites"));
     AppendMenuW(menu, MF_STRING, kOpenDataDir, Tr(L"打开配置与数据目录", L"Open Config & Data Folder"));
@@ -2422,34 +2412,6 @@ void MainWindow::ShowSettingsMenu(POINT screenPt) {
     case kCloseToTray:
         m_config.close_to_tray = !m_config.close_to_tray;
         UpdateTrayPresence();
-        saveConfig = true;
-        break;
-    case kTakeoverFolder:
-        if (IsDefaultFolderTakeoverEnabled()) {
-            DisableDefaultFolderTakeover();
-        } else {
-            wchar_t exeBuf[MAX_PATH]{};
-            DWORD len = GetModuleFileNameW(nullptr, exeBuf, MAX_PATH);
-            if (len > 0 && len < MAX_PATH) EnableDefaultFolderTakeover(exeBuf);
-        }
-        break;
-    case kInterceptWinE:
-        m_config.intercept_win_e = !m_config.intercept_win_e;
-        if (m_config.intercept_win_e) m_winEHook.Install(m_hwnd, WM_APP_WIN_E);
-        else m_winEHook.Uninstall();
-        saveConfig = true;
-        break;
-    case kStartWithWin:
-        if (IsStartWithWindowsEnabled()) {
-            DisableStartWithWindows();
-            m_config.start_with_windows = false;
-        } else {
-            wchar_t exeBuf[MAX_PATH]{};
-            DWORD len = GetModuleFileNameW(nullptr, exeBuf, MAX_PATH);
-            if (len > 0 && len < MAX_PATH && EnableStartWithWindows(exeBuf)) {
-                m_config.start_with_windows = true;
-            }
-        }
         saveConfig = true;
         break;
     case kImportOneCommander: ImportOneCommanderBookmarks(); break;
@@ -3351,8 +3313,8 @@ bool MainWindow::OpenQuickSearch(std::wstring initialQuery, bool closeOnEmptyBac
         QuickSearchCallbacks{
             .onHighlightItem = [this](const ViewItemEntry& item) {
                 if (auto* t = ActiveTab()) {
-                    if (item.absolutePidl) t->SelectItemByAbsolutePidl(item.absolutePidl.get(), false);
-                    else if (!item.fullPath.empty()) t->SelectFileInCurrentView(item.fullPath, false);
+                    if (item.absolutePidl) t->SelectItemByAbsolutePidl(item.absolutePidl.get(), false, false);
+                    else if (!item.fullPath.empty()) t->SelectFileInCurrentView(item.fullPath, false, false);
                 }
             },
             .onActivateItem = [this](const ViewItemEntry& item) {
@@ -3366,9 +3328,13 @@ bool MainWindow::OpenQuickSearch(std::wstring initialQuery, bool closeOnEmptyBac
                     return;
                 }
                 if (auto* t = ActiveTab()) {
-                    if (item.absolutePidl) t->SelectItemByAbsolutePidl(item.absolutePidl.get(), true);
-                    else if (!item.fullPath.empty()) t->SelectFileInCurrentView(item.fullPath, true);
-                    else t->FocusView();
+                    if (item.absolutePidl) t->SelectItemByAbsolutePidl(item.absolutePidl.get(), true, true);
+                    else if (!item.fullPath.empty()) {
+                        t->SelectFileInCurrentView(item.fullPath, false, true);
+                        t->FocusView();
+                    } else {
+                        t->FocusView();
+                    }
                 }
                 SHELLEXECUTEINFOW sei{};
                 sei.cbSize = sizeof(sei);
@@ -3386,8 +3352,11 @@ bool MainWindow::OpenQuickSearch(std::wstring initialQuery, bool closeOnEmptyBac
             },
             .onLocateItem = [this](const ViewItemEntry& item) {
                 if (auto* t = ActiveTab()) {
-                    if (item.absolutePidl) t->SelectItemByAbsolutePidl(item.absolutePidl.get(), true);
-                    else if (!item.fullPath.empty()) t->SelectFileInCurrentView(item.fullPath, true);
+                    if (item.absolutePidl) t->SelectItemByAbsolutePidl(item.absolutePidl.get(), true, true);
+                    else if (!item.fullPath.empty()) {
+                        t->SelectFileInCurrentView(item.fullPath, false, true);
+                        t->FocusView();
+                    }
                 }
             },
             .onDeepLocatePath = [this](const std::wstring& fullPath) {
@@ -3399,6 +3368,13 @@ bool MainWindow::OpenQuickSearch(std::wstring initialQuery, bool closeOnEmptyBac
             .onCopyItemPath = [this](const ViewItemEntry& item) {
                 const std::wstring& path = !item.fullPath.empty() ? item.fullPath : item.displayName;
                 CopyTextToClipboard(m_hwnd, path);
+            },
+            .onGoUp = [this]() {
+                if (auto* t = ActiveTab()) {
+                    if (t->GoUp()) {
+                        t->FocusView();
+                    }
+                }
             },
             .onDismissed = [this](bool restoreViewFocus) {
                 m_quickSearchFolderKey.clear();

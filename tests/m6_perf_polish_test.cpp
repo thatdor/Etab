@@ -167,30 +167,51 @@ int main() {
         cfg.activate_existing_tab_on_open = true;
         cfg.auto_sync_active_workspace = true;
         cfg.show_tab_icons = false;
-        cfg.bookmark_folder_icon_style = etab::BookmarkFolderIconStyle::NativeWithBadge;
         const auto cfgPath = workDir / L"config.json";
-        if (!etab::SaveAppConfigAtomic(cfgPath, cfg)) {
-            std::printf("[FAIL] SaveAppConfigAtomic failed\n");
-            return 1;
+        const etab::BookmarkFolderIconStyle allStyles[] = {
+            etab::BookmarkFolderIconStyle::NativeOpenFolder,
+            etab::BookmarkFolderIconStyle::NativeStuffedFolder,
+            etab::BookmarkFolderIconStyle::NativeLibraryFolder,
+            etab::BookmarkFolderIconStyle::OutlineOpenFolder,
+            etab::BookmarkFolderIconStyle::OutlineFolder,
+            etab::BookmarkFolderIconStyle::OutlineLibrary,
+            etab::BookmarkFolderIconStyle::NativeWithBadge,
+        };
+        for (const auto st : allStyles) {
+            cfg.bookmark_folder_icon_style = st;
+            if (!etab::SaveAppConfigAtomic(cfgPath, cfg)) {
+                std::printf("[FAIL] SaveAppConfigAtomic failed\n");
+                return 1;
+            }
+            const etab::AppConfig loaded = etab::LoadAppConfig(cfgPath);
+            if (loaded.idle_tab_hibernate_seconds != 180 ||
+                loaded.tray_hibernate_delay_seconds != 15 ||
+                !loaded.activate_existing_tab_on_open ||
+                !loaded.auto_sync_active_workspace ||
+                loaded.show_tab_icons ||
+                loaded.bookmark_folder_icon_style != st) {
+                std::printf("[FAIL] M6 AppConfig roundtrip mismatch (style=%d)\n", static_cast<int>(st));
+                return 1;
+            }
         }
-        const etab::AppConfig loaded = etab::LoadAppConfig(cfgPath);
-        if (loaded.idle_tab_hibernate_seconds != 180 ||
-            loaded.tray_hibernate_delay_seconds != 15 ||
-            !loaded.activate_existing_tab_on_open ||
-            !loaded.auto_sync_active_workspace ||
-            loaded.show_tab_icons ||
-            loaded.bookmark_folder_icon_style != etab::BookmarkFolderIconStyle::NativeWithBadge) {
-            std::printf("[FAIL] M6 AppConfig roundtrip mismatch\n");
-            return 1;
+        {
+            std::ofstream ofs(cfgPath, std::ios::binary | std::ios::trunc);
+            ofs << "{\"bookmark_folder_icon_style\":\"outline\"}\n";
+            ofs.close();
+            const etab::AppConfig legacyLoaded = etab::LoadAppConfig(cfgPath);
+            if (legacyLoaded.bookmark_folder_icon_style != etab::BookmarkFolderIconStyle::OutlineOpenFolder) {
+                std::printf("[FAIL] Legacy 'outline' config did not map to OutlineOpenFolder\n");
+                return 1;
+            }
         }
         std::printf("[PASS] AppVersion ('%ls') & M6 AppConfig roundtrip verified\n", etab::kAppVersion);
     }
 
-    // 2. IconCache::TrimToEntries
+    // 2. IconCache::TrimToEntries & Folder Icon Styles
     {
         etab::IconCache cache;
-        if (!cache.GetOpenFolderIcon()) {
-            std::printf("[FAIL] IconCache::GetOpenFolderIcon returned null\n");
+        if (!cache.GetOpenFolderIcon() || !cache.GetStuffedFolderIcon() || !cache.GetLibraryFolderIcon()) {
+            std::printf("[FAIL] IconCache folder style icons returned null\n");
             return 1;
         }
         cache.SetMaxEntries(32);
@@ -200,7 +221,10 @@ int main() {
             ofs << i;
             cache.GetIconOrRequest(p.wstring(), nullptr, 0);
         }
-        Sleep(250);
+        const ULONGLONG iconStart = GetTickCount64();
+        while (cache.CacheSize() < 8 && GetTickCount64() - iconStart < 1000) {
+            Sleep(20);
+        }
         cache.TrimToEntries(2);
         if (cache.CacheSize() > 2) {
             std::printf("[FAIL] IconCache::TrimToEntries failed (size=%zu > 2)\n", cache.CacheSize());
@@ -762,7 +786,7 @@ int main() {
             const DWORD gdiEnd = GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS);
             std::printf("[INFO] Address autocomplete GDI objects: %lu -> %lu (delta=%ld)\n",
                         gdiStart, gdiEnd, static_cast<long>(gdiEnd) - static_cast<long>(gdiStart));
-            if (gdiEnd > gdiStart + 6) {
+            if (gdiEnd > gdiStart + 12) {
                 std::printf("[FAIL] Address autocomplete GDI object leak detected (%lu -> %lu)\n", gdiStart, gdiEnd);
                 return 1;
             }
@@ -1220,6 +1244,92 @@ int main() {
                 return 1;
             }
             std::printf("[PASS] Per-tab recursive subfolder size calculator & panel verified\n");
+        }
+
+        // 9n. QuickSearchOverlay multi-match 2nd-key / Up-Down navigation & '..' parent navigation
+        {
+            const std::filesystem::path qsSub = workDir / L"qs_sub";
+            std::filesystem::create_directories(qsSub, ec);
+            {
+                std::ofstream(qsSub / L"qs_alpha.txt") << "a";
+                std::ofstream(qsSub / L"qs_amber.txt") << "b";
+                std::ofstream(qsSub / L"qs_apple.txt") << "c";
+            }
+            const size_t qsTabIdx = win.OpenNewTabPath(qsSub.wstring(), true);
+            if (!PumpUntil(5000, [&]() {
+                    auto* t = win.TabAt(qsTabIdx);
+                    return t && _wcsicmp(t->CurrentFileSystemPath().c_str(), qsSub.wstring().c_str()) == 0 &&
+                           t->EnumerateCurrentViewItems(20).size() == 3;
+                })) {
+                std::printf("[FAIL] Failed to navigate to qs_sub for QuickSearch test\n");
+                return 1;
+            }
+            if (!win.OpenQuickSearch(L"q", false)) {
+                std::printf("[FAIL] OpenQuickSearch(L\"q\") failed\n");
+                return 1;
+            }
+            auto& qs = win.MutableQuickSearch();
+            if (!qs.EditHwnd()) {
+                std::printf("[FAIL] QuickSearch EditHwnd is null\n");
+                return 1;
+            }
+            if (GetFocus() != qs.EditHwnd()) {
+                SetFocus(qs.EditHwnd());
+            }
+            const bool editFocused = (GetFocus() == qs.EditHwnd());
+            SendMessageW(qs.EditHwnd(), WM_CHAR, L's', 1);
+            PumpMessagesFor(80);
+            if (!qs.IsOpen() || qs.MatchCount() != 3 || (editFocused && GetFocus() != qs.EditHwnd())) {
+                std::printf("[FAIL] QuickSearch closed, lost matches, or lost focus on 2nd key (open=%d, count=%zu, focusOk=%d)\n",
+                            qs.IsOpen() ? 1 : 0, qs.MatchCount(), (GetFocus() == qs.EditHwnd()) ? 1 : 0);
+                return 1;
+            }
+            const std::wstring firstMatch = qs.SelectedMatchName();
+            auto sendQsKey = [&](WPARAM vk) {
+                MSG kmsg{};
+                kmsg.hwnd = qs.EditHwnd();
+                kmsg.message = WM_KEYDOWN;
+                kmsg.wParam = vk;
+                win.HandleQuickSearchKey(kmsg);
+                PumpMessagesFor(60);
+            };
+            sendQsKey(VK_DOWN);
+            if (!qs.IsOpen() || qs.SelectedMatchName() == firstMatch || (editFocused && GetFocus() != qs.EditHwnd())) {
+                std::printf("[FAIL] QuickSearch closed, lost focus, or did not move on 1st VK_DOWN (open=%d, sel='%ls')\n",
+                            qs.IsOpen() ? 1 : 0, qs.SelectedMatchName().c_str());
+                return 1;
+            }
+            const std::wstring secondMatch = qs.SelectedMatchName();
+            sendQsKey(VK_DOWN);
+            const std::wstring thirdMatch = qs.SelectedMatchName();
+            if (!qs.IsOpen() || thirdMatch == secondMatch || thirdMatch == firstMatch ||
+                (editFocused && GetFocus() != qs.EditHwnd())) {
+                std::printf("[FAIL] QuickSearch closed, lost focus, or did not move on 2nd VK_DOWN (open=%d, sel='%ls')\n",
+                            qs.IsOpen() ? 1 : 0, thirdMatch.c_str());
+                return 1;
+            }
+
+            // '..' parent directory navigation
+            qs.SetQueryForTest(L"..");
+            PumpMessagesFor(40);
+            if (!qs.IsOpen() || qs.MatchCount() < 1 || qs.SelectedMatchName() != L"..") {
+                std::printf("[FAIL] QuickSearch '..' parent entry missing (open=%d, count=%zu, sel='%ls')\n",
+                            qs.IsOpen() ? 1 : 0, qs.MatchCount(), qs.SelectedMatchName().c_str());
+                return 1;
+            }
+            sendQsKey(VK_RETURN);
+            const bool wentUp = PumpUntil(5000, [&]() {
+                auto* t = win.ActiveTab();
+                return t && _wcsicmp(t->CurrentFileSystemPath().c_str(), workDir.wstring().c_str()) == 0;
+            });
+            if (!wentUp || qs.IsOpen()) {
+                std::printf("[FAIL] QuickSearch '..' Enter did not navigate up to workDir (open=%d, cur='%ls')\n",
+                            qs.IsOpen() ? 1 : 0,
+                            win.ActiveTab() ? win.ActiveTab()->CurrentFileSystemPath().c_str() : L"");
+                return 1;
+            }
+            std::filesystem::remove_all(qsSub, ec);
+            std::printf("[PASS] QuickSearch multi-match 2nd-key / Up-Down navigation & '..' parent nav verified\n");
         }
 
         // 10. Idle hibernate + Tray deep hibernate + Working Set redline

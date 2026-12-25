@@ -338,25 +338,8 @@ void BookmarkPopupMenu::Paint(HDC hdc) {
             const int iy = ir.top + ((ir.bottom - ir.top) - iconSize) / 2;
             const RECT iconRc{ir.left + Scale(6), iy, ir.left + Scale(6) + iconSize, iy + iconSize};
             if (item->type == BookmarkNodeType::Folder) {
-                if (m_folderIconStyle == BookmarkFolderIconStyle::MinimalOutline && m_iconFont) {
-                    SelectObject(memDc, m_iconFont.get());
-                    SetTextColor(memDc, pal.iconEnabled);
-                    RECT glyphRc = iconRc;
-                    DrawTextW(memDc, L"\uE838", 1, &glyphRc,
-                              DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-                    if (m_font) SelectObject(memDc, m_font.get());
-                } else if (m_folderIconStyle == BookmarkFolderIconStyle::NativeWithBadge) {
-                    HICON icon = m_iconCache ? m_iconCache->GetFolderIcon() : nullptr;
-                    if (icon) {
-                        DrawIconEx(memDc, iconRc.left, iconRc.top, icon, iconSize, iconSize, 0, nullptr, DI_NORMAL);
-                    }
-                    DrawFolderCornerBadge(memDc, iconRc, pal.accent, rowBg);
-                } else {
-                    HICON icon = m_iconCache ? m_iconCache->GetOpenFolderIcon() : nullptr;
-                    if (icon) {
-                        DrawIconEx(memDc, iconRc.left, iconRc.top, icon, iconSize, iconSize, 0, nullptr, DI_NORMAL);
-                    }
-                }
+                DrawBookmarkFolderIcon(memDc, iconRc, m_folderIconStyle, m_iconCache,
+                                       m_iconFont.get(), m_font.get(), pal, rowBg);
             } else {
                 HICON icon = m_iconCache ? m_iconCache->GetIconOrRequest(item->path, m_hwnd, kMsgIconReady) : nullptr;
                 if (icon) {
@@ -949,6 +932,71 @@ bool BookmarkMenuController::SimulateHoverOpenSubmenu(size_t depth, size_t itemI
     MapWindowPoints(m_menus[depth]->Hwnd(), nullptr, reinterpret_cast<POINT*>(&r), 2);
     OpenSubmenu(depth, itemIndex, node, r);
     return m_menus.size() > depth + 1;
+}
+
+void DrawBookmarkFolderIcon(HDC hdc,
+                            const RECT& iconRc,
+                            BookmarkFolderIconStyle style,
+                            IconCache* iconCache,
+                            HFONT iconFont,
+                            HFONT restoreFont,
+                            const ThemePalette& pal,
+                            COLORREF bgColor) noexcept {
+    if (!hdc) return;
+    const int iconW = iconRc.right - iconRc.left;
+    const int iconH = iconRc.bottom - iconRc.top;
+    if (iconW <= 0 || iconH <= 0) return;
+
+    const wchar_t* outlineGlyph = nullptr;
+    switch (style) {
+    case BookmarkFolderIconStyle::OutlineOpenFolder:
+        outlineGlyph = L"\uE838";
+        break;
+    case BookmarkFolderIconStyle::OutlineFolder:
+        outlineGlyph = L"\uE8B7";
+        break;
+    case BookmarkFolderIconStyle::OutlineLibrary:
+        outlineGlyph = L"\uE8F1";
+        break;
+    default:
+        break;
+    }
+
+    if (outlineGlyph && iconFont) {
+        SelectObject(hdc, iconFont);
+        SetTextColor(hdc, pal.iconEnabled);
+        RECT glyphRc = iconRc;
+        DrawTextW(hdc, outlineGlyph, 1, &glyphRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        if (restoreFont) {
+            SelectObject(hdc, restoreFont);
+        }
+        return;
+    }
+
+    HICON icon = nullptr;
+    if (iconCache) {
+        switch (style) {
+        case BookmarkFolderIconStyle::NativeStuffedFolder:
+            icon = iconCache->GetStuffedFolderIcon();
+            break;
+        case BookmarkFolderIconStyle::NativeLibraryFolder:
+            icon = iconCache->GetLibraryFolderIcon();
+            break;
+        case BookmarkFolderIconStyle::NativeWithBadge:
+            icon = iconCache->GetFolderIcon();
+            break;
+        case BookmarkFolderIconStyle::NativeOpenFolder:
+        default:
+            icon = iconCache->GetOpenFolderIcon();
+            break;
+        }
+    }
+    if (icon) {
+        DrawIconEx(hdc, iconRc.left, iconRc.top, icon, iconW, iconH, 0, nullptr, DI_NORMAL);
+    }
+    if (style == BookmarkFolderIconStyle::NativeWithBadge) {
+        DrawFolderCornerBadge(hdc, iconRc, pal.accent, bgColor);
+    }
 }
 
 }  // namespace etab

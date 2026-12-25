@@ -2,6 +2,7 @@
 
 #include <objbase.h>
 #include <shellapi.h>
+#include <shlobj.h>
 
 #include <algorithm>
 #include <cwctype>
@@ -52,8 +53,7 @@ std::wstring IconCache::NormalizeKey(const std::wstring& path) {
     return key;
 }
 
-HICON IconCache::GetFolderIcon() {
-    std::lock_guard<std::mutex> lock(m_mutex);
+HICON IconCache::EnsureDefaultFolderIconLocked() {
     if (!m_defaultFolderIcon) {
         SHFILEINFOW sfi{};
         if (SHGetFileInfoW(
@@ -66,6 +66,11 @@ HICON IconCache::GetFolderIcon() {
         }
     }
     return m_defaultFolderIcon;
+}
+
+HICON IconCache::GetFolderIcon() {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    return EnsureDefaultFolderIconLocked();
 }
 
 HICON IconCache::GetOpenFolderIcon() {
@@ -87,7 +92,44 @@ HICON IconCache::GetOpenFolderIcon() {
             }
         }
     }
-    return m_openFolderIcon;
+    return m_openFolderIcon ? m_openFolderIcon : EnsureDefaultFolderIconLocked();
+}
+
+HICON IconCache::GetStuffedFolderIcon() {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    if (!m_stuffedFolderIcon) {
+        SHSTOCKICONINFO sii{};
+        sii.cbSize = sizeof(sii);
+        if (SUCCEEDED(SHGetStockIconInfo(SIID_STUFFEDFOLDER, SHGSI_ICON | SHGSI_SMALLICON, &sii)) && sii.hIcon) {
+            m_stuffedFolderIcon = sii.hIcon;
+        }
+    }
+    return m_stuffedFolderIcon ? m_stuffedFolderIcon : EnsureDefaultFolderIconLocked();
+}
+
+HICON IconCache::GetLibraryFolderIcon() {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    if (!m_libraryFolderIcon) {
+        if (UniquePidl libPidl = GetKnownFolderPidl(FOLDERID_Libraries)) {
+            SHFILEINFOW sfi{};
+            if (SHGetFileInfoW(
+                    reinterpret_cast<LPCWSTR>(libPidl.get()),
+                    0,
+                    &sfi,
+                    sizeof(sfi),
+                    SHGFI_PIDL | SHGFI_ICON | SHGFI_SMALLICON) &&
+                sfi.hIcon) {
+                m_libraryFolderIcon = sfi.hIcon;
+            }
+        }
+        if (!m_libraryFolderIcon) {
+            HICON smallIcon = nullptr;
+            if (ExtractIconExW(L"imageres.dll", -1023, nullptr, &smallIcon, 1) > 0 && smallIcon) {
+                m_libraryFolderIcon = smallIcon;
+            }
+        }
+    }
+    return m_libraryFolderIcon ? m_libraryFolderIcon : EnsureDefaultFolderIconLocked();
 }
 
 void IconCache::EnsureWorkerStarted() {
@@ -320,6 +362,14 @@ void IconCache::Shutdown() {
     if (m_openFolderIcon) {
         DestroyIcon(m_openFolderIcon);
         m_openFolderIcon = nullptr;
+    }
+    if (m_stuffedFolderIcon) {
+        DestroyIcon(m_stuffedFolderIcon);
+        m_stuffedFolderIcon = nullptr;
+    }
+    if (m_libraryFolderIcon) {
+        DestroyIcon(m_libraryFolderIcon);
+        m_libraryFolderIcon = nullptr;
     }
 }
 

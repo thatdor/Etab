@@ -634,25 +634,8 @@ void BookmarkBar::Paint(HDC hdc) {
             const RECT iconRc{lay.rect.left + Scale(kPadLeftDip), iy,
                               lay.rect.left + Scale(kPadLeftDip) + iconSize, iy + iconSize};
             if (node.type == BookmarkNodeType::Folder) {
-                if (m_folderIconStyle == BookmarkFolderIconStyle::MinimalOutline && m_iconFont) {
-                    SelectObject(memDc, m_iconFont.get());
-                    SetTextColor(memDc, pal.iconEnabled);
-                    RECT glyphRc = iconRc;
-                    DrawTextW(memDc, L"\uE838", 1, &glyphRc,
-                              DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-                    if (m_font) SelectObject(memDc, m_font.get());
-                } else if (m_folderIconStyle == BookmarkFolderIconStyle::NativeWithBadge) {
-                    HICON icon = m_iconCache ? m_iconCache->GetFolderIcon() : nullptr;
-                    if (icon) {
-                        DrawIconEx(memDc, iconRc.left, iconRc.top, icon, iconSize, iconSize, 0, nullptr, DI_NORMAL);
-                    }
-                    DrawFolderCornerBadge(memDc, iconRc, pal.accent, btnBg);
-                } else {
-                    HICON icon = m_iconCache ? m_iconCache->GetOpenFolderIcon() : nullptr;
-                    if (icon) {
-                        DrawIconEx(memDc, iconRc.left, iconRc.top, icon, iconSize, iconSize, 0, nullptr, DI_NORMAL);
-                    }
-                }
+                DrawBookmarkFolderIcon(memDc, iconRc, m_folderIconStyle, m_iconCache,
+                                       m_iconFont.get(), m_font.get(), pal, btnBg);
             } else {
                 HICON icon = m_iconCache ? m_iconCache->GetIconOrRequest(node.path, m_hwnd, kMsgIconReady) : nullptr;
                 if (icon) {

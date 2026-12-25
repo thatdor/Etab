@@ -63,7 +63,7 @@ public:
     bool NavigateToPidl(PCIDLIST_ABSOLUTE pidl);
     bool NavigateToPath(std::wstring_view path);
     bool NavigateAndSelectFile(std::wstring_view filePath);
-    bool SelectFileInCurrentView(std::wstring_view filePath, bool beginEdit = false);
+    bool SelectFileInCurrentView(std::wstring_view filePath, bool beginEdit = false, bool focusItem = true);
     bool GoBack();
     bool GoForward();
     bool GoUp();
@@ -120,7 +120,7 @@ public:
                                                          size_t startIndex = 0,
                                                          size_t* outTotalCount = nullptr) const;
     UniquePidl ResolveFolderPidlByDisplayName(std::wstring_view displayName) const;
-    bool SelectItemByAbsolutePidl(PCIDLIST_ABSOLUTE absPidl, bool focusView = false);
+    bool SelectItemByAbsolutePidl(PCIDLIST_ABSOLUTE absPidl, bool focusView = false, bool focusItem = true);
     bool IsFileViewFocused() const;
     bool IsNavPaneHwnd(HWND hwnd) const;
     const std::wstring& Title() const noexcept { return m_title; }

@@ -27,6 +27,7 @@ struct QuickSearchCallbacks {
     std::function<void(const ViewItemEntry& item)> onLocateItem;
     std::function<void(const std::wstring& fullPath)> onDeepLocatePath;
     std::function<void(const ViewItemEntry& item)> onCopyItemPath;
+    std::function<void()> onGoUp;
     std::function<void(bool restoreViewFocus)> onDismissed;
 };
 
@@ -82,6 +83,7 @@ private:
         size_t itemIndex = 0;
         int score = 0;
         std::vector<std::pair<size_t, size_t>> highlightRanges;
+        bool isParentNav = false;
     };
 
     int Scale(int dip) const noexcept;
